@@ -11,12 +11,13 @@ stage = instruments.BSC203_HDR50()
 
 # # 7/13: Stage angle = 0 corresponds to AoP = 128.34 deg
 #          Stage angle = 51.66 --> 179.95 deg
-stage.set_angle(0)
+# # 7/17: Zero angle: 51.33 deg
 
+stage.set_angle(51.33)
 time.sleep(1)
-stage.set_angle(51.66)
+stage.set_angle(231.33)
 
-time.sleep(50)
+time.sleep(5)
 
 
 # Get AoP

@@ -10,7 +10,7 @@ filename = "51_3_angle.png"
 subfolder.mkdir(parents=True, exist_ok=True)
 file_path = subfolder / filename
 
-h5_path = "/Users/studio-05/BioSensors-Lab/FLIR Mono Polarization/events2pol_calib/2026-07-13_17-33-42_316.h5"  #set this to your capture
+h5_path = '/Users/studio-05/Documents/Events to Polarization/FLIR_images/FLIR Mono Polarization/2026-07-17_14-57-47_029.h5'  #set this to your capture
 # Choose ROI (resolution shape is (H,W) = (1024, 1224))
 roi_x = (650, 950)
 roi_y = (50, 350)
