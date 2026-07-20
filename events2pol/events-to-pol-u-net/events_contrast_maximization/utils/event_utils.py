@@ -488,7 +488,7 @@ def events_to_voxel_torch(xs, ys, ts, ps, B, device=None, sensor_size=(180, 240)
     bins = []
     dt = ts[-1]-ts[0]
     t_norm = (ts-ts[0])/dt*(B-1)
-    zeros = torch.zeros(t_norm.size())
+    zeros = torch.zeros(t_norm.size(), device=t_norm.device)
     for bi in range(B):
         if temporal_bilinear:
             bilinear_weights = torch.max(zeros, 1.0-torch.abs(t_norm-bi))

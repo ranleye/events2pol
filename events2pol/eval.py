@@ -207,8 +207,7 @@ def main(args):
     os.makedirs(os.path.join(args.output_dir, 'eval_images'), exist_ok=True)
 
     for idx in tqdm(range(len(test_dataset)), desc='Evaluating', unit='scene'):
-        events_path = test_dataset.scenes[idx][0]
-        scene_name  = os.path.basename(os.path.dirname(events_path))
+        scene_name = test_dataset.scenes[idx][2]
 
         scene = test_dataset[idx]
         out_path = os.path.join(args.output_dir, 'eval_images')

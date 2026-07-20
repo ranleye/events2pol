@@ -1,5 +1,5 @@
 """
-Crops .hdf5 events files to desired resolution, performs inference, and uses inferred DoLP image to perform
+Performs inference on already-cropped .hdf5 event files and uses the inferred DoLP image to perform
 registration with GT FLIR image.
 
 If FLIR .h5 file contains more than one (DoLP, AoP) frame pair, frame pairs should be averaged. The resulting
@@ -8,8 +8,8 @@ If FLIR .h5 file contains more than one (DoLP, AoP) frame pair, frame pairs shou
 
 Spatial crop should be centered with respect to the original spatial dimensions.
 
-orig_events_dir may contain multiple event files for the same scene with varying bias parameters. These should
-all correspond to only one GT file.
+cropped_events_dir may contain multiple event files for the same scene with varying bias parameters. These
+should all correspond to only one GT file.
 
 Something to test: We should perform registration and cropping for each of the variants for the same scene, and
 make sure that the registration is performed in about the same way (scale, translation) over all the cases.
@@ -17,28 +17,29 @@ make sure that the registration is performed in about the same way (scale, trans
 Note: Ideally we would perform registration without inference, but I currently cannot think of a way to do this.
 
 Input:
-    - orig_events_dir: Trimmed .hdf5 files
+    - cropped_events_dir: Cropped, flat V2E-schema .hdf5 event files, produced upstream by
+      raw_to_cropped_events.py (reads trimmed .raw recordings via the Metavision SDK, center-crops, and
+      writes this schema directly -- see that script's docstring). This script has no dependency on that
+      conversion step; it only reads the flat schema.
     - orig_gt_dir: FLIR .h5 files
 Output:
-    - output_events_dir: Cropped .hdf5 files
     - output_gt_dir: Cropped and registered GT labels, stored as .npy files
         Shape: (2, H, W) float32, where channel 0 --> DoLP and channel 1 --> AoP
 
 Implementation notes:
-    - The event crop is a fixed, centered crop taken independently of registration (no search). Only the GT
-      is registered, to match that already-fixed crop.
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
       frame) via a coarse grid search refined by a local continuous optimizer, maximizing SSIM between the
       resized GT DoLP crop and the model's inferred DoLP. Translation is included because the event camera
       and FLIR camera are two independently-mounted cameras -- there's no reason to assume they're
       co-boresighted just because the event-side crop is centered on its own sensor.
-    - Output event files are re-encoded into the flat V2E-style schema PolarizationEventDataset actually
-      reads (single 'events' dataset, shape (N,4) uint32, columns [t_us, x, y, p]), not the original
-      Prophesee CD-group HDF5 schema -- so this script's output is directly trainable, not just cropped.
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
       against their own inferred DoLP (this is the docstring's "test": the fitted registration parameters
       should agree across variants of the same scene), then reconciled to a single per-scene registration
       via the median of each parameter, since exactly one GT .npy is produced per scene.
+    - Deliberately has no dependency on the Metavision SDK or OpenEB at all (no metavision_core/
+      metavision_hal imports, and -- unlike raw_to_cropped_events.py's HDF5 ECF-plugin dependency when it
+      was doing this reading step -- no HDF5_PLUGIN_PATH is needed either): input event files are already
+      in the flat V2E schema, read via plain h5py with no native plugin involved.
 """
 
 import argparse
@@ -47,6 +48,7 @@ import glob
 import os
 import re
 import sys
+from typing import cast
 
 import h5py
 import numpy as np
@@ -56,8 +58,6 @@ from scipy.optimize import minimize
 from skimage.metrics import structural_similarity as ssim
 from skimage.transform import resize as sk_resize
 from tqdm import tqdm
-
-from metavision_core.event_io import EventsIterator
 
 EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
 sys.path.insert(0, EVENTS2POL_DIR)
@@ -82,11 +82,12 @@ CONSISTENCY_TOLERANCE_FRAC = 0.05
 _SCENE_VARIANT_RE = re.compile(r'^(?P<scene>.+?)_CT_\d+_trimmed\.hdf5$')
 
 
-def group_scene_variants(orig_events_dir):
+def group_scene_variants(cropped_events_dir):
     """
-    Groups trimmed event .hdf5 files by scene name. Files sharing a scene name are treated as
-    bias/threshold variants of the same physical capture (e.g. 'scene_0_CT_15_trimmed.hdf5',
-    'scene_0_CT_20_trimmed.hdf5' -> scene 'scene_0'), all matching one GT file.
+    Groups cropped, flat V2E-schema event .hdf5 files by scene name. Files sharing a scene name
+    are treated as bias/threshold variants of the same physical capture (e.g.
+    'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5' -> scene 'scene_0'), all matching
+    one GT file.
 
     Only "*_trimmed.hdf5" files are considered -- non-trimmed originals are ignored.
     Falls back to stripping just the "_trimmed.hdf5" suffix if no "_CT_<n>" marker is present, so
@@ -95,7 +96,7 @@ def group_scene_variants(orig_events_dir):
     Returns: dict {scene_name: [file_path, ...]} (sorted).
     """
     scenes = {}
-    for path in sorted(glob.glob(os.path.join(orig_events_dir, '*_trimmed.hdf5'))):
+    for path in sorted(glob.glob(os.path.join(cropped_events_dir, '*_trimmed.hdf5'))):
         basename = os.path.basename(path)
         m = _SCENE_VARIANT_RE.match(basename)
         scene_name = m.group('scene') if m else basename[:-len('_trimmed.hdf5')]
@@ -104,66 +105,21 @@ def group_scene_variants(orig_events_dir):
 
 
 # ---------------------------------------------------------------------------
-# Event cropping / format conversion
+# Event reading
 # ---------------------------------------------------------------------------
 
-def crop_events(input_hdf5_path, target_hw=TARGET_HW, delta_t=200000):
+def read_v2e_hdf5(input_hdf5_path):
     """
-    Centers-crops an event .hdf5 file's (x, y) coordinates to target_hw, streaming the source in
-    delta_t-sized chunks via EventsIterator -- these recordings can be 100-300M events, so chunked
-    reading keeps memory bounded regardless of source file size.
+    Reads a flat V2E-schema event .hdf5 file (single 'events' dataset, shape (N,4) uint32,
+    columns [t_us, x, y, p]), as written by raw_to_cropped_events.py. Files are already
+    center-cropped to TARGET_HW upstream, so no cropping happens here.
 
-    Returns (t, x, y, p) numpy arrays (t rebased to start at 0, x/y shifted to be relative to the
-    crop box's top-left corner).
+    Returns (t, x, y, p) numpy arrays.
     """
-    target_h, target_w = target_hw
-    mv_iterator = EventsIterator(input_path=input_hdf5_path, delta_t=delta_t, do_time_shifting=False)
-    native_h, native_w = mv_iterator.get_size()
-    if target_h > native_h or target_w > native_w:
-        raise ValueError(
-            f"target_hw {target_hw} exceeds native sensor size ({native_h}, {native_w}) for "
-            f"'{input_hdf5_path}'"
-        )
-    x0 = (native_w - target_w) // 2
-    y0 = (native_h - target_h) // 2
-
-    t_chunks, x_chunks, y_chunks, p_chunks = [], [], [], []
-    for evs in mv_iterator:
-        if len(evs) == 0:
-            continue
-        mask = (evs['x'] >= x0) & (evs['x'] < x0 + target_w) & (evs['y'] >= y0) & (evs['y'] < y0 + target_h)
-        if not np.any(mask):
-            continue
-        t_chunks.append(evs['t'][mask].astype(np.int64))
-        x_chunks.append((evs['x'][mask].astype(np.int32) - x0).astype(np.uint16))
-        y_chunks.append((evs['y'][mask].astype(np.int32) - y0).astype(np.uint16))
-        p_chunks.append(evs['p'][mask].astype(np.int8))
-
-    if not t_chunks:
-        raise RuntimeError(f"No events survived cropping for '{input_hdf5_path}'")
-
-    t = np.concatenate(t_chunks)
-    x = np.concatenate(x_chunks)
-    y = np.concatenate(y_chunks)
-    p = np.concatenate(p_chunks)
-    t = t - t.min()
+    with h5py.File(input_hdf5_path, 'r') as f:
+        events = cast(h5py.Dataset, f['events'])[:]
+    t, x, y, p = events[:, 0], events[:, 1], events[:, 2], events[:, 3]
     return t, x, y, p
-
-
-def write_v2e_hdf5(t, x, y, p, output_path):
-    """
-    Writes events in the flat V2E-style schema PolarizationEventDataset expects: a single
-    'events' dataset, shape (N, 4) uint32, columns [t_us, x, y, p] (p in {0, 1}).
-    """
-    events = np.stack([
-        t.astype(np.uint32),
-        x.astype(np.uint32),
-        y.astype(np.uint32),
-        p.astype(np.uint32),
-    ], axis=1)
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    with h5py.File(output_path, 'w') as f:
-        f.create_dataset('events', data=events, compression='gzip', compression_opts=4)
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +163,7 @@ def load_and_average_gt(flir_h5_path):
     Returns (dolp, aop_rad) at native demosaiced resolution (e.g. 1024x1224), aop_rad in [0, pi).
     """
     with h5py.File(flir_h5_path, 'r') as f:
-        frames = f['camera/frames'][:]  # (N, H, W, 1) uint16
+        frames = cast(h5py.Dataset, f['camera/frames'])[:]  # (N, H, W, 1) uint16
 
     raw = frames.squeeze(axis=-1).astype(np.float64).mean(axis=0).astype(np.float32)  # (H, W)
 
@@ -386,12 +342,11 @@ def main(args):
 
     model = load_model(args, device)
 
-    os.makedirs(args.output_events_dir, exist_ok=True)
     os.makedirs(args.output_gt_dir, exist_ok=True)
 
-    scenes = group_scene_variants(args.orig_events_dir)
+    scenes = group_scene_variants(args.cropped_events_dir)
     if not scenes:
-        raise RuntimeError(f"No '*_trimmed.hdf5' files found in {args.orig_events_dir}")
+        raise RuntimeError(f"No '*_trimmed.hdf5' files found in {args.cropped_events_dir}")
 
     csv_rows = []
     tol_px = CONSISTENCY_TOLERANCE_FRAC * TARGET_HW[0]
@@ -408,10 +363,7 @@ def main(args):
         for variant_path in variant_paths:
             variant_name = os.path.splitext(os.path.basename(variant_path))[0]
 
-            t, x, y, p = crop_events(variant_path, target_hw=TARGET_HW)
-
-            out_events_path = os.path.join(args.output_events_dir, os.path.basename(variant_path))
-            write_v2e_hdf5(t, x, y, p, out_events_path)
+            t, x, y, p = read_v2e_hdf5(variant_path)
 
             pred_dolp, _ = run_inference(model, t, x, y, p, device, args.num_bins, target_hw=TARGET_HW)
 
@@ -468,16 +420,15 @@ def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
-        description='Crop event .hdf5 files to the training resolution, run UNet inference, and '
-                    'register/crop GT FLIR polarization frames to match.')
+        description='Run UNet inference on cropped V2E-schema event .hdf5 files and register/crop '
+                    'GT FLIR polarization frames to match.')
     parser.add_argument('--checkpoint_path', required=True,
                         help='Path to UNet checkpoint (.pth)')
-    parser.add_argument('--orig_events_dir', required=True,
-                        help='Directory of trimmed .hdf5 event files (Prophesee CD-group schema)')
+    parser.add_argument('--cropped_events_dir', required=True,
+                        help='Directory of cropped, trimmed V2E-schema .hdf5 event files, e.g. '
+                            'produced by raw_to_cropped_events.py')
     parser.add_argument('--orig_gt_dir', required=True,
                         help='Directory of FLIR .h5 GT captures, one per scene')
-    parser.add_argument('--output_events_dir', required=True,
-                        help='Directory to write cropped .hdf5 event files (flat V2E schema)')
     parser.add_argument('--output_gt_dir', required=True,
                         help='Directory to write cropped+registered GT .npy files, visualizations, '
                             'and the registration_report.csv consistency report')

@@ -30,7 +30,7 @@ import statistics
 import numpy as np
 import matplotlib.pyplot as plt
 
-SCENE_NUM = 1
+SCENE_NUM = 0
 
 
 def parse_args():
@@ -341,7 +341,7 @@ def main():
     ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
     motion_bounds = {}    # 'start'/'stop' host_time values, filled in by monitor_motion
 
-    log_path = "recording_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
+    log_path = f"scene_{SCENE_NUM}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
     if args.output_dir != "":
         log_path = os.path.join(args.output_dir, log_path)
 

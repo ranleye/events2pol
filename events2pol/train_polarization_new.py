@@ -1,6 +1,7 @@
 import argparse
 import glob
 import os
+import re
 import sys
 
 import h5py
@@ -45,6 +46,12 @@ def plot_grad_flow(named_parameters, count, epoch):
 # Dataset
 # ---------------------------------------------------------------------------
 
+# Matches crop_and_register.py's group_scene_variants() convention: bias/threshold variants of
+# the same scene (e.g. 'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5') share one GT
+# file under the 'scene_0' name, even though each variant is a separate training example.
+_SCENE_VARIANT_RE = re.compile(r'^(?P<scene>.+?)_CT_\d+_trimmed\.hdf5$')
+
+
 class PolarizationEventDataset(Dataset):
     """
     Loads V2E synthetic event HDF5 files and paired GT polarization labels.
@@ -57,6 +64,14 @@ class PolarizationEventDataset(Dataset):
     columns [t_μs, x, y, p] where p ∈ {0, 1}.
 
     GT .npy schema: shape (2, H, W) float32 — [DoLP, AoP_radians].
+
+    Two on-disk layouts are supported under events_root, both matched independently:
+      - '<scene_name>/*_events.h5': one file per scene subdirectory: scene name comes from the
+        directory, so it's also used directly as the display/variant name.
+      - '*.hdf5' (flat, no subdirectory -- e.g. raw_to_cropped_events.py's output): the GT scene
+        name is recovered from the filename (stripping a '_CT_<n>_trimmed' bias-variant suffix if
+        present, else '_trimmed'), but the *file's own* basename is kept as the display/variant
+        name, since multiple bias-variant files legitimately share one scene name/GT file here.
     """
 
     def __init__(self, data_dir, gt_dir, subset, num_bins, sensor_size):
@@ -76,11 +91,26 @@ class PolarizationEventDataset(Dataset):
         gt_root = os.path.join(gt_dir, gt_subset)
 
         self.scenes = []
+
         for events_path in sorted(glob.glob(os.path.join(events_root, '*', '*_events.h5'))):
             scene_name = os.path.basename(os.path.dirname(events_path))
             gt_path = os.path.join(gt_root, scene_name + '.npy')
             if os.path.exists(gt_path):
-                self.scenes.append((events_path, gt_path))
+                self.scenes.append((events_path, gt_path, scene_name))
+
+        for events_path in sorted(glob.glob(os.path.join(events_root, '*.hdf5'))):
+            basename = os.path.basename(events_path)
+            m = _SCENE_VARIANT_RE.match(basename)
+            if m:
+                scene_name = m.group('scene')
+            elif basename.endswith('_trimmed.hdf5'):
+                scene_name = basename[:-len('_trimmed.hdf5')]
+            else:
+                scene_name = os.path.splitext(basename)[0]
+            gt_path = os.path.join(gt_root, scene_name + '.npy')
+            if os.path.exists(gt_path):
+                variant_name = os.path.splitext(basename)[0]
+                self.scenes.append((events_path, gt_path, variant_name))
 
         if len(self.scenes) == 0:
             raise RuntimeError(
@@ -92,7 +122,7 @@ class PolarizationEventDataset(Dataset):
         return len(self.scenes)
 
     def __getitem__(self, idx):
-        events_path, gt_path = self.scenes[idx]
+        events_path, gt_path, _ = self.scenes[idx]
         H, W = self.sensor_size
 
         # Load V2E events: (N, 4) uint32 — [t_μs, x, y, p]
