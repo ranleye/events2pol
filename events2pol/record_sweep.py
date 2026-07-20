@@ -30,6 +30,8 @@ import statistics
 import numpy as np
 import matplotlib.pyplot as plt
 
+SCENE_NUM = 1
+
 
 def parse_args():
     """Parse command line arguments."""
@@ -389,8 +391,6 @@ def main():
     if trimmed_path is not None:
         plot_event_rate(trimmed_path, t0=start_ts)
     plt.show()
-
-    # Convert to h5?
 
 
     # Cleanup (not needed?)
