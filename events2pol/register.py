@@ -1,10 +1,10 @@
 """
-Performs inference on already-cropped .hdf5 event files and uses the inferred DoLP image to perform
-registration with GT FLIR image.
+Computes a polarity-agnostic event-count heatmap from already-cropped .hdf5 event files and uses
+it to perform registration with the GT FLIR image -- no model or inference required.
 
-If FLIR .h5 file contains more than one (DoLP, AoP) frame pair, frame pairs should be averaged. The resulting
-    average DoLP and AoP frames should then be registered and cropped to match the inferred DoLP image.
-    Spatial upsampling or downsampling may be necessary.
+If FLIR .h5 file contains more than one (DoLP, AoP) frame pair, frame pairs should be averaged. The
+    resulting average DoLP and AoP frames should then be registered and cropped to match the event
+    heatmap. Spatial upsampling or downsampling may be necessary.
 
 Spatial crop should be centered with respect to the original spatial dimensions.
 
@@ -13,8 +13,6 @@ should all correspond to only one GT file.
 
 Something to test: We should perform registration and cropping for each of the variants for the same scene, and
 make sure that the registration is performed in about the same way (scale, translation) over all the cases.
-
-Note: Ideally we would perform registration without inference, but I currently cannot think of a way to do this.
 
 Input:
     - cropped_events_dir: Cropped, flat V2E-schema .hdf5 event files, produced upstream by
@@ -29,17 +27,20 @@ Output:
 Implementation notes:
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
       frame) via a coarse grid search refined by a local continuous optimizer, maximizing SSIM between the
-      resized GT DoLP crop and the model's inferred DoLP. Translation is included because the event camera
-      and FLIR camera are two independently-mounted cameras -- there's no reason to assume they're
-      co-boresighted just because the event-side crop is centered on its own sensor.
+      resized GT DoLP crop and a polarity-agnostic event-count heatmap (ON+OFF combined, log1p-compressed
+      and max-normalized to [0,1], computed directly from the cropped event file -- see
+      compute_event_heatmap()). Translation is included because the event camera and FLIR camera are two
+      independently-mounted cameras -- there's no reason to assume they're co-boresighted just because the
+      event-side crop is centered on its own sensor.
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
-      against their own inferred DoLP (this is the docstring's "test": the fitted registration parameters
+      against their own event heatmap (this is the docstring's "test": the fitted registration parameters
       should agree across variants of the same scene), then reconciled to a single per-scene registration
       via the median of each parameter, since exactly one GT .npy is produced per scene.
-    - Deliberately has no dependency on the Metavision SDK or OpenEB at all (no metavision_core/
-      metavision_hal imports, and -- unlike raw_to_cropped_events.py's HDF5 ECF-plugin dependency when it
-      was doing this reading step -- no HDF5_PLUGIN_PATH is needed either): input event files are already
-      in the flat V2E schema, read via plain h5py with no native plugin involved.
+    - Deliberately has no dependency on the Metavision SDK, OpenEB, or torch/a trained model at all (no
+      metavision_core/metavision_hal/torch imports): input event files are already in the flat V2E schema,
+      read via plain h5py with no native plugin involved -- unlike raw_to_cropped_events.py's HDF5
+      ECF-plugin dependency when it was doing this reading step, no HDF5_PLUGIN_PATH is needed either --
+      and the registration target is the event count heatmap itself, not a model prediction.
 """
 
 import argparse
@@ -47,27 +48,18 @@ import csv
 import glob
 import os
 import re
-import sys
 from typing import cast
 
 import h5py
 import numpy as np
-import torch
 import matplotlib.pyplot as plt
 from scipy.optimize import minimize
 from skimage.metrics import structural_similarity as ssim
 from skimage.transform import resize as sk_resize
 from tqdm import tqdm
 
-EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
-sys.path.insert(0, EVENTS2POL_DIR)
-from model.model import UNet_v1 as model_arch  # noqa: E402
-from events_contrast_maximization.utils.event_utils import events_to_voxel_torch  # noqa: E402
-
-CHECKPOINT_NAME = 'UNet_v1_epoch_55'
-
-TARGET_HW = (480, 640)  # (H, W) -- matches the resolution UNet_v1_epoch_55 was trained at
-                        # (hardcoded the same way in eval.py / train_polarization_new.py)
+TARGET_HW = (480, 640)  # (H, W) -- matches the fixed resolution the downstream UNet training
+                        # pipeline expects (hardcoded the same way in eval.py / train_polarization_new.py)
 
 # "Something to test" tolerance: if per-variant registration parameters (crop_height, center_x,
 # center_y) spread by more than this fraction of TARGET_HW[0] across bias variants of the same
@@ -123,29 +115,30 @@ def read_v2e_hdf5(input_hdf5_path):
 
 
 # ---------------------------------------------------------------------------
-# Inference
+# Event heatmap (registration target)
 # ---------------------------------------------------------------------------
 
-def run_inference(model, t, x, y, p, device, num_bins, target_hw=TARGET_HW):
+def compute_event_heatmap(x, y, target_hw=TARGET_HW, log_scale=True):
     """
-    Builds a voxel grid from cropped event arrays and runs the model, following eval.py's
-    extraction convention: channel 0 = DoLP (clamped [0,1]), channels 1-2 = sin/cos(2*AoP).
+    Accumulates a 2D event-count histogram over (y, x), ignoring polarity entirely (ON+OFF
+    combined) -- the intuition being that an object's shape/silhouette should be discernible from
+    where events fired a lot vs. a little, regardless of polarity. Trusts the upstream crop
+    invariant (x in [0,W), y in [0,H)), same as read_v2e_hdf5()'s docstring.
+
+    Event counts are typically very peaky -- a handful of hot pixels can otherwise dominate the
+    registration score -- so the raw counts are log1p-compressed by default, then max-normalized
+    to [0,1] to match the domain register_crop() compares against (same convention gt_dolp_full
+    crops are in).
+
+    Returns a target_hw float32 array in [0,1].
     """
-    t_torch = torch.from_numpy(t.astype(np.float32)).to(device)
-    x_torch = torch.from_numpy(x.astype(np.float32)).to(device)
-    y_torch = torch.from_numpy(y.astype(np.float32)).to(device)
-    p_torch = (torch.from_numpy(p.astype(np.float32)) * 2.0 - 1.0).to(device)  # {0,1} -> {-1,1}
-
-    voxel = events_to_voxel_torch(x_torch, y_torch, t_torch, p_torch, num_bins,
-                                  device=device, sensor_size=target_hw)
-    voxel = voxel.unsqueeze(0).to(device)  # (1, num_bins, H, W)
-
-    with torch.no_grad():
-        pred = model(voxel)
-    pred = pred[0]  # (1, 3, H, W) -> (3, H, W)
-    pred_dolp = pred[0].clamp(0, 1).cpu().numpy().astype(np.float32)
-    pred_aop = 0.5 * torch.atan2(pred[1], pred[2]).cpu().numpy().astype(np.float32)
-    return pred_dolp, pred_aop
+    h, w = target_hw
+    heatmap = np.zeros((h, w), dtype=np.float64)
+    np.add.at(heatmap, (y, x), 1)  # scatter-add, correct under repeated (x,y) pairs
+    if log_scale:
+        heatmap = np.log1p(heatmap)
+    heatmap = heatmap / max(heatmap.max(), 1e-6)
+    return heatmap.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -219,10 +212,10 @@ def _crop_and_resize(image, crop_height, center_x, center_y, target_hw):
     return resized.astype(np.float32)
 
 
-def register_crop(gt_dolp_full, inferred_dolp, target_hw=TARGET_HW):
+def register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW):
     """
     Searches (crop_height, center_x, center_y) to maximize SSIM between a resized crop of
-    gt_dolp_full and inferred_dolp. Two stages: coarse grid over the whole valid range, then a
+    gt_dolp_full and event_heatmap. Two stages: coarse grid over the whole valid range, then a
     local gradient-free continuous refinement (Powell) from the best coarse point, for sub-pixel
     precision.
 
@@ -238,7 +231,7 @@ def register_crop(gt_dolp_full, inferred_dolp, target_hw=TARGET_HW):
         candidate = _crop_and_resize(gt_dolp_full, crop_h, cx, cy, target_hw)
         if candidate is None:
             return -1.0
-        return float(ssim(candidate, inferred_dolp, data_range=1.0))
+        return float(ssim(candidate, event_heatmap, data_range=1.0))
 
     # Coarse grid: sweep crop height (i.e. scale), and at each height sweep a coarse grid of
     # valid center positions.
@@ -324,24 +317,7 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
 # Main
 # ---------------------------------------------------------------------------
 
-def load_model(args, device):
-    model = model_arch(num_bins=args.num_bins)
-    checkpoint = torch.load(args.checkpoint_path, map_location='cpu', weights_only=True)
-    model.load_state_dict(checkpoint['state_dict'])
-    print(f"Loaded checkpoint from epoch {checkpoint['epoch']} "
-          f"(avg loss: {checkpoint['avg_loss']:.4f})")
-    return model.to(device).eval()
-
-
 def main(args):
-    if args.device == 'cpu':
-        device = torch.device('cpu')
-    else:
-        device = torch.device(f'cuda:{args.device}' if torch.cuda.is_available() else 'cpu')
-    print(f'Using device: {device}')
-
-    model = load_model(args, device)
-
     os.makedirs(args.output_gt_dir, exist_ok=True)
 
     scenes = group_scene_variants(args.cropped_events_dir)
@@ -363,11 +339,11 @@ def main(args):
         for variant_path in variant_paths:
             variant_name = os.path.splitext(os.path.basename(variant_path))[0]
 
-            t, x, y, p = read_v2e_hdf5(variant_path)
+            _, x, y, _ = read_v2e_hdf5(variant_path)
 
-            pred_dolp, _ = run_inference(model, t, x, y, p, device, args.num_bins, target_hw=TARGET_HW)
+            event_heatmap = compute_event_heatmap(x, y, target_hw=TARGET_HW)
 
-            crop_h, cx, cy, best_ssim = register_crop(gt_dolp_full, pred_dolp, target_hw=TARGET_HW)
+            crop_h, cx, cy, best_ssim = register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW)
             variant_results.append({
                 'scene': scene_name,
                 'variant': variant_name,
@@ -420,10 +396,8 @@ def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
-        description='Run UNet inference on cropped V2E-schema event .hdf5 files and register/crop '
-                    'GT FLIR polarization frames to match.')
-    parser.add_argument('--checkpoint_path', required=True,
-                        help='Path to UNet checkpoint (.pth)')
+        description='Register/crop GT FLIR polarization frames to match a polarity-agnostic '
+                    'event-count heatmap computed from cropped V2E-schema event .hdf5 files.')
     parser.add_argument('--cropped_events_dir', required=True,
                         help='Directory of cropped, trimmed V2E-schema .hdf5 event files, e.g. '
                             'produced by raw_to_cropped_events.py')
@@ -432,9 +406,5 @@ if __name__ == '__main__':
     parser.add_argument('--output_gt_dir', required=True,
                         help='Directory to write cropped+registered GT .npy files, visualizations, '
                             'and the registration_report.csv consistency report')
-    parser.add_argument('--num_bins', type=int, default=600,
-                        help='Temporal bins per voxel — must match training')
-    parser.add_argument('--device', default='0',
-                        help='GPU index (e.g. 0), or "cpu"')
     args = parser.parse_args()
     main(args)

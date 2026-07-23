@@ -5,7 +5,7 @@ Converts trimmed Prophesee .raw event recordings directly to center-cropped, fla
 from .venv-metavision with openeb-5.3.0/build/utils/scripts/setup_env.sh sourced.
 
 This replaces the old two-step manual process (convert_to_h5.sh -> metavision_file_to_hdf5,
-producing a full native-resolution CD-group .hdf5, followed by crop_and_register.py's own
+producing a full native-resolution CD-group .hdf5, followed by register.py's own
 cropping step) with a single direct .raw -> cropped .hdf5 conversion: no full-resolution
 intermediate file is ever written, and no HDF5 ECF-plugin dependency is needed downstream
 because the output uses plain gzip compression.
@@ -13,7 +13,7 @@ because the output uses plain gzip compression.
 Input:
     - input_dir: Trimmed .raw files (e.g. data/orig_events/*_trimmed.raw, produced by
       record_sweep.py's trim_raw_recording()). Untrimmed originals are ignored, matching
-      crop_and_register.py's group_scene_variants() convention.
+      register.py's group_scene_variants() convention.
 Output:
     - output_dir: Center-cropped .hdf5 files in the flat V2E schema PolarizationEventDataset
       reads (single 'events' dataset, shape (N,4) uint32, columns [t_us, x, y, p]), one per
@@ -31,7 +31,7 @@ from metavision_core.event_io import EventsIterator
 
 TARGET_HW = (480, 640)  # (H, W) -- matches the resolution UNet_v1_epoch_55 was trained at
                         # (hardcoded the same way in eval.py / train_polarization_new.py /
-                        # crop_and_register.py)
+                        # register.py)
 
 
 def crop_raw_to_target(input_raw_path, target_hw=TARGET_HW, delta_t=1_000_000):

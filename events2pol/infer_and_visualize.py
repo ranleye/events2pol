@@ -1,11 +1,13 @@
 """
 Runs UNet inference on a single cropped, flat V2E-schema event .hdf5 file and visualizes the
 predicted DoLP/AoP -- no GT comparison. Useful for quickly sanity-checking what a checkpoint is
-actually predicting (e.g. while debugging why crop_and_register.py's registration isn't
-converging -- see registration_report.csv's ssim column).
+actually predicting.
 
-Reuses crop_and_register.py's model loading, event reading, inference, and visualization
-functions directly rather than duplicating them.
+Reuses register.py's event reading (read_v2e_hdf5) and visualization (save_visualization)
+directly rather than duplicating them. Model loading and inference (load_model/run_inference)
+live here rather than in register.py, since register.py's registration no longer needs a model
+prediction at all (it registers against a polarity-agnostic event-count heatmap instead) -- this
+script is now the only remaining consumer of the trained checkpoint.
 
 Input:
     - events_path: a single cropped V2E-schema .hdf5 file (as produced by
@@ -15,11 +17,49 @@ Output:
 """
 
 import argparse
+import os
+import sys
 
 import numpy as np
 import torch
 
-from crop_and_register import TARGET_HW, load_model, read_v2e_hdf5, run_inference, save_visualization
+from register import TARGET_HW, read_v2e_hdf5, save_visualization
+
+EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
+sys.path.insert(0, EVENTS2POL_DIR)
+from model.model import UNet_v1 as model_arch  # noqa: E402
+from events_contrast_maximization.utils.event_utils import events_to_voxel_torch  # noqa: E402
+
+
+def load_model(args, device):
+    model = model_arch(num_bins=args.num_bins)
+    checkpoint = torch.load(args.checkpoint_path, map_location='cpu', weights_only=True)
+    model.load_state_dict(checkpoint['state_dict'])
+    print(f"Loaded checkpoint from epoch {checkpoint['epoch']} "
+          f"(avg loss: {checkpoint['avg_loss']:.4f})")
+    return model.to(device).eval()
+
+
+def run_inference(model, t, x, y, p, device, num_bins, target_hw=TARGET_HW):
+    """
+    Builds a voxel grid from cropped event arrays and runs the model, following eval.py's
+    extraction convention: channel 0 = DoLP (clamped [0,1]), channels 1-2 = sin/cos(2*AoP).
+    """
+    t_torch = torch.from_numpy(t.astype(np.float32)).to(device)
+    x_torch = torch.from_numpy(x.astype(np.float32)).to(device)
+    y_torch = torch.from_numpy(y.astype(np.float32)).to(device)
+    p_torch = (torch.from_numpy(p.astype(np.float32)) * 2.0 - 1.0).to(device)  # {0,1} -> {-1,1}
+
+    voxel = events_to_voxel_torch(x_torch, y_torch, t_torch, p_torch, num_bins,
+                                  device=device, sensor_size=target_hw)
+    voxel = voxel.unsqueeze(0).to(device)  # (1, num_bins, H, W)
+
+    with torch.no_grad():
+        pred = model(voxel)
+    pred = pred[0]  # (1, 3, H, W) -> (3, H, W)
+    pred_dolp = pred[0].clamp(0, 1).cpu().numpy().astype(np.float32)
+    pred_aop = 0.5 * torch.atan2(pred[1], pred[2]).cpu().numpy().astype(np.float32)
+    return pred_dolp, pred_aop
 
 
 def main(args):
@@ -39,8 +79,7 @@ def main(args):
         # extremely slow on CPU for real recordings (tens of millions of events). Since this
         # script is a quick qualitative check, not a metrics run, uniformly thinning the
         # (already time-ordered) array trades voxel density for a large speedup. Not for
-        # final evaluation -- use crop_and_register.py / eval.py with the full event stream
-        # for that.
+        # final evaluation -- use eval.py with the full event stream for that.
         stride = len(t) // args.max_events
         t, x, y, p = t[::stride], x[::stride], y[::stride], p[::stride]
         print(f"Subsampled to {len(t)} events (stride={stride}) for a faster approximate voxel grid")
@@ -48,8 +87,8 @@ def main(args):
     pred_dolp, pred_aop = run_inference(model, t, x, y, p, device, args.num_bins, target_hw=TARGET_HW)
 
     # run_inference's raw atan2 output is in (-pi/2, pi/2]; wrap to [0, pi) to match
-    # save_visualization's expected AoP convention (same wrap crop_and_register.py applies to
-    # GT AoP in apply_registration()).
+    # save_visualization's expected AoP convention (same wrap register.py applies to GT AoP in
+    # apply_registration()).
     pred_aop = np.where(pred_aop < 0, pred_aop + np.pi, pred_aop).astype(np.float32)
 
     save_visualization(pred_dolp, pred_aop, args.output_path, title_suffix=' (predicted)')

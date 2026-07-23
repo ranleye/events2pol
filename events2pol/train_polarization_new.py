@@ -46,7 +46,7 @@ def plot_grad_flow(named_parameters, count, epoch):
 # Dataset
 # ---------------------------------------------------------------------------
 
-# Matches crop_and_register.py's group_scene_variants() convention: bias/threshold variants of
+# Matches register.py's group_scene_variants() convention: bias/threshold variants of
 # the same scene (e.g. 'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5') share one GT
 # file under the 'scene_0' name, even though each variant is a separate training example.
 _SCENE_VARIANT_RE = re.compile(r'^(?P<scene>.+?)_CT_\d+_trimmed\.hdf5$')

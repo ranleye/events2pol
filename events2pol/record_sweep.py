@@ -30,15 +30,14 @@ import statistics
 import numpy as np
 import matplotlib.pyplot as plt
 
-SCENE_NUM = 0
-
-
 def parse_args():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(description='Metavision RAW file Recorder.',
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
         '-o', '--output-dir', default="", help="Directory where to create RAW file with recorded event data")
+    parser.add_argument(
+        '-n', '--name', default="", help="Scene name")
     parser.add_argument(
         '--bias-file', default="", help="Path to a .bias file to load onto the camera before recording")
     parser.add_argument(
@@ -341,7 +340,7 @@ def main():
     ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
     motion_bounds = {}    # 'start'/'stop' host_time values, filled in by monitor_motion
 
-    log_path = f"scene_{SCENE_NUM}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
+    log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
     if args.output_dir != "":
         log_path = os.path.join(args.output_dir, log_path)
 
@@ -386,11 +385,11 @@ def main():
         print("-- Could not determine motion window (no samples collected); skipping trim --")
 
     # Plot event rate: full recording, and trimmed window (if available) for comparison
-    print("-- Plotting event rate --")
-    plot_event_rate(log_path)
-    if trimmed_path is not None:
-        plot_event_rate(trimmed_path, t0=start_ts)
-    plt.show()
+    # print("-- Plotting event rate --")
+    # plot_event_rate(log_path)
+    # if trimmed_path is not None:
+    #     plot_event_rate(trimmed_path, t0=start_ts)
+    # plt.show()
 
 
     # Cleanup (not needed?)
