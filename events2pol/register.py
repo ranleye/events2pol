@@ -11,9 +11,6 @@ Spatial crop should be centered with respect to the original spatial dimensions.
 cropped_events_dir may contain multiple event files for the same scene with varying bias parameters. These
 should all correspond to only one GT file.
 
-Something to test: We should perform registration and cropping for each of the variants for the same scene, and
-make sure that the registration is performed in about the same way (scale, translation) over all the cases.
-
 Input:
     - cropped_events_dir: Cropped, flat V2E-schema .hdf5 event files, produced upstream by
       raw_to_cropped_events.py (reads trimmed .raw recordings via the Metavision SDK, center-crops, and
@@ -33,8 +30,8 @@ Implementation notes:
       independently-mounted cameras -- there's no reason to assume they're co-boresighted just because the
       event-side crop is centered on its own sensor.
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
-      against their own event heatmap (this is the docstring's "test": the fitted registration parameters
-      should agree across variants of the same scene), then reconciled to a single per-scene registration
+      against their own event heatmap (the fitted registration parameters should agree across variants of
+      the same scene), then reconciled to a single per-scene registration
       via the median of each parameter, since exactly one GT .npy is produced per scene.
     - Deliberately has no dependency on the Metavision SDK, OpenEB, or torch/a trained model at all (no
       metavision_core/metavision_hal/torch imports): input event files are already in the flat V2E schema,
@@ -71,19 +68,22 @@ CONSISTENCY_TOLERANCE_FRAC = 0.05
 # Scene discovery
 # ---------------------------------------------------------------------------
 
-_SCENE_VARIANT_RE = re.compile(r'^(?P<scene>.+?)_CT_\d+_trimmed\.hdf5$')
+_SCENE_VARIANT_RE = re.compile(r'^(?P<scene>scene_\d+)(?:_.+)?_trimmed\.hdf5$')
 
 
 def group_scene_variants(cropped_events_dir):
     """
-    Groups cropped, flat V2E-schema event .hdf5 files by scene name. Files sharing a scene name
-    are treated as bias/threshold variants of the same physical capture (e.g.
+    Groups cropped, flat V2E-schema event .hdf5 files by scene name. Filenames are expected to
+    follow the convention 'scene_{number}_{extra info}', where '{extra info}' is optional and
+    arbitrary (e.g. a bias/threshold marker, a lighting condition, etc.); after
+    raw_to_cropped_events.py this becomes 'scene_{number}_{extra info}_trimmed.hdf5'. Files sharing
+    a 'scene_{number}' prefix are treated as variants of the same physical capture (e.g.
     'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5' -> scene 'scene_0'), all matching
     one GT file.
 
     Only "*_trimmed.hdf5" files are considered -- non-trimmed originals are ignored.
-    Falls back to stripping just the "_trimmed.hdf5" suffix if no "_CT_<n>" marker is present, so
-    scenes without bias variants are still handled.
+    Falls back to stripping just the "_trimmed.hdf5" suffix if the file doesn't start with
+    "scene_{number}", so oddly-named files are still handled rather than skipped.
 
     Returns: dict {scene_name: [file_path, ...]} (sorted).
     """
@@ -353,9 +353,8 @@ def main(args):
                 'ssim': best_ssim,
             })
 
-        # "Something to test": verify registration is consistent across bias variants of the
-        # same scene (all variants should agree on roughly the same scale/translation, since
-        # they're the same physical camera looking at the same static scene).
+        # Verify registration is consistent across bias variants of the same scene (all variants
+        # should agree on roughly the same scale/translation).
         crop_heights = [r['crop_height'] for r in variant_results]
         center_xs = [r['center_x'] for r in variant_results]
         center_ys = [r['center_y'] for r in variant_results]

@@ -46,10 +46,11 @@ def plot_grad_flow(named_parameters, count, epoch):
 # Dataset
 # ---------------------------------------------------------------------------
 
-# Matches register.py's group_scene_variants() convention: bias/threshold variants of
-# the same scene (e.g. 'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5') share one GT
-# file under the 'scene_0' name, even though each variant is a separate training example.
-_SCENE_VARIANT_RE = re.compile(r'^(?P<scene>.+?)_CT_\d+_trimmed\.hdf5$')
+# Matches register.py's group_scene_variants() convention: files named 'scene_{number}
+# _{extra info}_trimmed.hdf5', where '{extra info}' is optional and arbitrary, share one GT file
+# under the 'scene_{number}' name (e.g. 'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5'
+# -> 'scene_0'), even though each variant is a separate training example.
+_SCENE_VARIANT_RE = re.compile(r'^(?P<scene>scene_\d+)(?:_.+)?_trimmed\.hdf5$')
 
 
 class PolarizationEventDataset(Dataset):
@@ -69,9 +70,10 @@ class PolarizationEventDataset(Dataset):
       - '<scene_name>/*_events.h5': one file per scene subdirectory: scene name comes from the
         directory, so it's also used directly as the display/variant name.
       - '*.hdf5' (flat, no subdirectory -- e.g. raw_to_cropped_events.py's output): the GT scene
-        name is recovered from the filename (stripping a '_CT_<n>_trimmed' bias-variant suffix if
-        present, else '_trimmed'), but the *file's own* basename is kept as the display/variant
-        name, since multiple bias-variant files legitimately share one scene name/GT file here.
+        name is recovered from the filename via the 'scene_{number}_{extra info}_trimmed' /
+        '_trimmed' convention (see _SCENE_VARIANT_RE above), but the *file's own* basename is kept
+        as the display/variant name, since multiple variant files legitimately share one scene
+        name/GT file here.
     """
 
     def __init__(self, data_dir, gt_dir, subset, num_bins, sensor_size):
