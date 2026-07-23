@@ -216,6 +216,8 @@ def trim_raw_recording(full_raw_path, trimmed_raw_path, start_ts, end_ts, delta_
     start_ts, end_ts: trim window in microseconds, in the raw file's own unshifted timestamp
     domain (i.e. the same absolute device-clock microseconds seen live during recording, not
     rebased to the file's first event).
+
+    Returns the number of events written to trimmed_raw_path.
     """
     # EventsIterator requires start_ts to be an exact multiple of delta_t in "delta_t" mode;
     # round down so we don't lose any of the requested window.
@@ -249,6 +251,8 @@ def trim_raw_recording(full_raw_path, trimmed_raw_path, start_ts, end_ts, delta_
               f"not cover this range (e.g. it may have been stopped before the stage finished moving). --")
     else:
         print(f"-- trim_raw_recording: wrote {n_events} events, spanning [{first_ts}, {last_ts}] us --")
+
+    return n_events
 
 def load_bias_file(device, bias_file_path):
     """
@@ -380,7 +384,16 @@ def main():
 
         trimmed_path = os.path.splitext(log_path)[0] + "_trimmed.raw"
         print(f"-- Trimming recording to {trimmed_path} --")
-        trim_raw_recording(log_path, trimmed_path, start_ts, end_ts)
+        n_trimmed_events = trim_raw_recording(log_path, trimmed_path, start_ts, end_ts)
+
+        # Only the trimmed file is meant to be kept -- remove the full recording now that its
+        # events have been carried over. If trimming came up empty (e.g. the motion window
+        # missed the actual recording), keep the full file instead so the capture isn't lost.
+        if n_trimmed_events > 0:
+            os.remove(log_path)
+            print(f"-- Removed full recording {log_path} (trimmed file retained) --")
+        else:
+            print(f"-- Keeping full recording {log_path}: trimmed file has no events --")
     else:
         print("-- Could not determine motion window (no samples collected); skipping trim --")
 
