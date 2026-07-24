@@ -10,10 +10,10 @@ prediction at all (it registers against a polarity-agnostic event-count heatmap 
 script is now the only remaining consumer of the trained checkpoint.
 
 Input:
-    - events_path: a single cropped V2E-schema .hdf5 file (as produced by
+    - events: a single cropped V2E-schema .hdf5 file (as produced by
       raw_to_cropped_events.py), already at TARGET_HW resolution.
 Output:
-    - output_path: a .png visualization (DoLP + AoP side by side).
+    - output: a .png visualization (DoLP + AoP side by side).
 """
 
 import argparse
@@ -33,7 +33,7 @@ from events_contrast_maximization.utils.event_utils import events_to_voxel_torch
 
 def load_model(args, device):
     model = model_arch(num_bins=args.num_bins)
-    checkpoint = torch.load(args.checkpoint_path, map_location='cpu', weights_only=True)
+    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
     model.load_state_dict(checkpoint['state_dict'])
     print(f"Loaded checkpoint from epoch {checkpoint['epoch']} "
           f"(avg loss: {checkpoint['avg_loss']:.4f})")
@@ -71,7 +71,7 @@ def main(args):
 
     model = load_model(args, device)
 
-    t, x, y, p = read_v2e_hdf5(args.events_path)
+    t, x, y, p = read_v2e_hdf5(args.events)
 
     if args.max_events is not None and len(t) > args.max_events:
         # events_to_voxel_torch is O(num_bins * n_events) -- it re-scans and scatters the full
@@ -91,19 +91,19 @@ def main(args):
     # apply_registration()).
     pred_aop = np.where(pred_aop < 0, pred_aop + np.pi, pred_aop).astype(np.float32)
 
-    save_visualization(pred_dolp, pred_aop, args.output_path, title_suffix=' (predicted)')
-    print(f"Wrote visualization to {args.output_path}")
+    save_visualization(pred_dolp, pred_aop, args.output, title_suffix=' (predicted)')
+    print(f"Wrote visualization to {args.output}")
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description='Run UNet inference on a single cropped V2E-schema event .hdf5 file and '
                     'visualize the predicted DoLP/AoP, with no GT comparison.')
-    parser.add_argument('--checkpoint_path', required=True,
+    parser.add_argument('--checkpoint', required=True,
                         help='Path to UNet checkpoint (.pth)')
-    parser.add_argument('--events_path', required=True,
+    parser.add_argument('--events', required=True,
                         help='Path to a single cropped V2E-schema .hdf5 event file')
-    parser.add_argument('--output_path', required=True,
+    parser.add_argument('--output', required=True,
                         help='Path to write the DoLP/AoP visualization .png')
     parser.add_argument('--num_bins', type=int, default=600,
                         help='Temporal bins per voxel — must match training')

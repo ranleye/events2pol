@@ -14,7 +14,7 @@ stage = instruments.BSC203_HDR50()
 # # 7/17: Zero angle: 51.33 deg
 
 stage.set_angle(51.33)
-time.sleep(1)
+time.sleep(50)
 stage.set_angle(231.33)
 
 time.sleep(5)
