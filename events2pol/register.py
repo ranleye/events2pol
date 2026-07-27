@@ -24,15 +24,19 @@ Implementation notes:
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
       frame) via a coarse grid search refined by a local continuous optimizer, maximizing normalized
       cross-correlation (NCC) between Sobel-gradient edge maps (see compute_edge_map()) of the resized GT
-      DoLP crop and of a event-count heatmap (ON+OFF combined, log1p-compressed and max-normalized to
-      [0,1], computed directly from the cropped event file -- see compute_event_heatmap()), rather than
-      their raw pixel values directly -- DoLP brightness and event density don't reliably correspond (can
-      even be near-inverted), so scoring edges instead of raw intensity sidesteps that assumption. NCC
-      (not SSIM) is used to score the edge maps specifically because both are mostly flat/zero background
-      (~97% in practice) -- windowed SSIM scores flat-vs-flat background agreement as near-perfect,
-      which was empirically found to let badly misaligned crops score almost as high as the true
-      alignment; global NCC doesn't have this failure mode since constant background regions contribute
-      no variance to the correlation.
+      intensity crop (total unpolarized intensity s0, not DoLP -- see load_and_average_gt()) and of a
+      event-count heatmap (ON+OFF combined, log1p-compressed and max-normalized to [0,1], computed
+      directly from the cropped event file -- see compute_event_heatmap()), rather than their raw pixel
+      values directly. GT intensity is used as the registration target (rather than DoLP) because it's
+      expected to correlate with event-count structure more directly, since events fire on log-intensity
+      changes; the winning crop parameters are then applied separately to the actual DoLP/AoP channels.
+      Edges (not raw pixel values) are scored because intensity brightness and event density still don't
+      reliably correspond in absolute terms (can be scaled or inverted), so scoring edges sidesteps that
+      assumption. NCC (not SSIM) is used to score the edge maps specifically because both are mostly
+      flat/zero background in practice -- windowed SSIM scores flat-vs-flat background agreement as
+      near-perfect, which was empirically found to let badly misaligned crops score almost as high as the
+      true alignment; global NCC doesn't have this failure mode since constant background regions
+      contribute no variance to the correlation.
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
       against their own event heatmap (the fitted registration parameters should agree across variants of
       the same scene), then reconciled to a single per-scene registration
@@ -69,13 +73,13 @@ TARGET_HW = (480, 640)  # (H, W) -- matches the fixed resolution the downstream 
 CONSISTENCY_TOLERANCE_FRAC = 0.05
 
 # Gaussian sigma (pixels) used to smooth images before Sobel edge extraction in
-# compute_edge_map(), to reduce noise sensitivity in the gradient. Deliberately not tiny (e.g. 1px):
-# the coarse grid search in register_crop() only samples ~200 (crop_height, center_x, center_y)
-# combinations, and thin (small-sigma) edges leave narrow basins of attraction that the coarse
-# grid can easily miss entirely; empirically, sigma>=~5 widens edges enough for the existing grid
-# density to reliably land near the true registration. Not exposed as a CLI arg, same as
+# compute_edge_map(), to reduce noise sensitivity in the gradient. Currently at 1.0 to test
+# NCC-based registration against GT intensity (rather than GT DoLP) with minimal smoothing --
+# note a prior experiment against GT DoLP found sigma=1 left edges too thin for the coarse grid
+# search in register_crop() (only ~200 samples) to reliably land near them, requiring sigma>=~5;
+# revisit if the same issue shows up against intensity. Not exposed as a CLI arg, same as
 # CONSISTENCY_TOLERANCE_FRAC.
-EDGE_SIGMA = 5.0
+EDGE_SIGMA = 1.0
 
 # Median filter window size (pixels) applied to each image before Gaussian smoothing + Sobel in
 # compute_edge_map(), to strip impulsive/salt-and-pepper-style noise (isolated noisy pixels in
@@ -148,8 +152,8 @@ def compute_event_heatmap(x, y, target_hw=TARGET_HW, log_scale=True):
 
     Event counts are typically very peaky -- a handful of hot pixels can otherwise dominate the
     registration score -- so the raw counts are log1p-compressed by default, then max-normalized
-    to [0,1] to match the domain register_crop() compares against (same convention gt_dolp_full
-    crops are in).
+    to [0,1] to match the domain register_crop() compares against (same convention the GT
+    reference image's crops are in).
 
     Returns a target_hw float32 array in [0,1].
     """
@@ -174,7 +178,13 @@ def load_and_average_gt(flir_h5_path):
 
     Demosaic pattern and AoP formula match read_aop.py exactly.
 
-    Returns (dolp, aop_rad) at native demosaiced resolution (e.g. 1024x1224), aop_rad in [0, pi).
+    Also returns the total (unpolarized) intensity s0 = (i0+i45+i90+i135)/2, max-normalized to
+    [0,1] -- used as the registration target in main() instead of DoLP, since intensity structure
+    (what an event camera's log-intensity changes actually respond to) is expected to correlate
+    with event-count structure more directly than degree-of-polarization does.
+
+    Returns (dolp, aop_rad, intensity) at native demosaiced resolution (e.g. 1024x1224), aop_rad
+    in [0, pi), intensity in [0,1].
     """
     with h5py.File(flir_h5_path, 'r') as f:
         frames = cast(h5py.Dataset, f['camera/frames'])[:]  # (N, H, W, 1) uint16
@@ -197,7 +207,9 @@ def load_and_average_gt(flir_h5_path):
     aop_rad = 0.5 * np.arctan2(s2, s1)
     aop_rad = np.where(aop_rad < 0, aop_rad + np.pi, aop_rad).astype(np.float32)
 
-    return dolp, aop_rad
+    intensity = (s0 / max(s0.max(), 1e-6)).astype(np.float32)
+
+    return dolp, aop_rad, intensity
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +259,8 @@ def compute_edge_map(image, sigma=EDGE_SIGMA, median_size=MEDIAN_FILTER_SIZE):
     heatmap) otherwise produce spurious high-gradient "edges" after Sobel that have nothing to do
     with real object silhouettes, and can throw off the NCC-based registration search.
     """
-    denoised = median_filter(image, size=median_size)
+    # denoised = median_filter(image, size=median_size)  # disabled for now, testing without it
+    denoised = image
     smoothed = gaussian(denoised, sigma=sigma, preserve_range=True)
     edges = sobel(smoothed)
     edges = edges / max(edges.max(), 1e-6)
@@ -271,18 +284,21 @@ def _normalized_cross_correlation(a, b):
     return float(np.dot(a, b) / max(denom, 1e-12))
 
 
-def register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW):
+def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
     """
     Searches (crop_height, center_x, center_y) to maximize normalized cross-correlation (NCC, see
     _normalized_cross_correlation()) between Sobel-edge maps (see compute_edge_map()) of a resized
-    crop of gt_dolp_full and of event_heatmap, rather than their raw pixel values directly. Two
-    stages: coarse grid over the whole valid range, then a local gradient-free continuous
-    refinement (Powell) from the best coarse point, for sub-pixel precision.
+    crop of gt_reference_full and of event_heatmap, rather than their raw pixel values directly.
+    gt_reference_full is whatever full-res GT channel registration is being scored against
+    (currently GT intensity -- see main()); the returned crop parameters are then applied to the
+    actual DoLP/AoP channels separately via apply_registration(). Two stages: coarse grid over the
+    whole valid range, then a local gradient-free continuous refinement (Powell) from the best
+    coarse point, for sub-pixel precision.
 
     Returns (crop_height, center_x, center_y, best_ncc).
     """
     target_h, target_w = target_hw
-    native_h, native_w = gt_dolp_full.shape
+    native_h, native_w = gt_reference_full.shape
 
     max_crop_h = min(native_h, native_w * target_h / target_w)
 
@@ -290,7 +306,7 @@ def register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW):
 
     def score(params):
         crop_h, cx, cy = params
-        candidate = _crop_and_resize(gt_dolp_full, crop_h, cx, cy, target_hw)
+        candidate = _crop_and_resize(gt_reference_full, crop_h, cx, cy, target_hw)
         if candidate is None:
             return -1.0
         candidate_edges = compute_edge_map(candidate)
@@ -376,21 +392,21 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
     plt.close(fig)
 
 
-def save_comparison_plot(dolp, event_heatmap, output_path, title_suffix=""):
+def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=""):
     """
-    Saves a 2x2 grid: top row is the raw registered GT DoLP crop vs. the raw event-count heatmap;
-    bottom row is their Sobel-gradient edge maps (see compute_edge_map()) -- i.e. what
-    registration actually compares -- for visually sanity-checking both the raw inputs and the
-    edge-based registration match.
+    Saves a 2x2 grid: top row is the raw registered GT reference crop (currently GT intensity --
+    see main()) used for registration vs. the raw event-count heatmap; bottom row is their
+    Sobel-gradient edge maps (see compute_edge_map()) -- i.e. what registration actually compares
+    -- for visually sanity-checking both the raw inputs and the edge-based registration match.
     """
-    dolp_edges = compute_edge_map(dolp)
+    reference_edges = compute_edge_map(gt_reference)
     heatmap_edges = compute_edge_map(event_heatmap)
 
     fig, axes = plt.subplots(2, 2, figsize=(10, 10))
 
-    im00 = axes[0, 0].imshow(dolp, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im00, ax=axes[0, 0], label="DoLP")
-    axes[0, 0].set_title(f"Registered GT DoLP{title_suffix}")
+    im00 = axes[0, 0].imshow(gt_reference, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im00, ax=axes[0, 0], label="Intensity")
+    axes[0, 0].set_title(f"Registered GT Intensity{title_suffix}")
     axes[0, 0].axis("off")
 
     im01 = axes[0, 1].imshow(event_heatmap, cmap="viridis", vmin=0, vmax=1)
@@ -398,9 +414,9 @@ def save_comparison_plot(dolp, event_heatmap, output_path, title_suffix=""):
     axes[0, 1].set_title(f"Event heatmap{title_suffix}")
     axes[0, 1].axis("off")
 
-    im10 = axes[1, 0].imshow(dolp_edges, cmap="viridis", vmin=0, vmax=1)
+    im10 = axes[1, 0].imshow(reference_edges, cmap="viridis", vmin=0, vmax=1)
     fig.colorbar(im10, ax=axes[1, 0], label="Edge magnitude")
-    axes[1, 0].set_title("DoLP edges")
+    axes[1, 0].set_title("GT reference edges")
     axes[1, 0].axis("off")
 
     im11 = axes[1, 1].imshow(heatmap_edges, cmap="viridis", vmin=0, vmax=1)
@@ -432,7 +448,7 @@ def main(args):
             print(f"WARNING: no GT file '{gt_path}' for scene '{scene_name}', skipping")
             continue
 
-        gt_dolp_full, gt_aop_full = load_and_average_gt(gt_path)
+        gt_dolp_full, gt_aop_full, gt_intensity_full = load_and_average_gt(gt_path)
 
         variant_results = []
         variant_heatmaps = {}
@@ -443,7 +459,7 @@ def main(args):
 
             event_heatmap = compute_event_heatmap(x, y, target_hw=TARGET_HW)
 
-            crop_h, cx, cy, best_ncc = register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW)
+            crop_h, cx, cy, best_ncc = register_crop(gt_intensity_full, event_heatmap, target_hw=TARGET_HW)
             variant_results.append({
                 'scene': scene_name,
                 'variant': variant_name,
@@ -487,9 +503,12 @@ def main(args):
         save_visualization(dolp, aop, os.path.join(args.output_gt_dir, scene_name + '.png'))
 
         if args.plot_comparison:
+            intensity_registered = _crop_and_resize(gt_intensity_full, median_crop_h, median_cx, median_cy,
+                                                     target_hw=TARGET_HW)
             for variant_name, event_heatmap in variant_heatmaps.items():
                 comparison_path = os.path.join(args.output_gt_dir, f'{variant_name}_comparison.png')
-                save_comparison_plot(dolp, event_heatmap, comparison_path, title_suffix=f' ({variant_name})')
+                save_comparison_plot(intensity_registered, event_heatmap, comparison_path,
+                                      title_suffix=f' ({variant_name})')
 
     csv_path = os.path.join(args.output_gt_dir, 'registration_report.csv')
     fieldnames = ['scene', 'variant', 'crop_height', 'center_x', 'center_y', 'ncc', 'consistent']
