@@ -2,9 +2,11 @@
 Computes a polarity-agnostic event-count heatmap from already-cropped .hdf5 event files and uses
 it to perform registration with the GT FLIR image -- no model or inference required.
 
-If FLIR .h5 file contains more than one (DoLP, AoP) frame pair, frame pairs should be averaged. The
-    resulting average DoLP and AoP frames should then be registered and cropped to match the event
-    heatmap. Spatial upsampling or downsampling may be necessary.
+If FLIR .h5 file contains more than one (DoLP, AoP) frame pair, frame pairs should be averaged.
+    The resulting average frame is demosaiced into DoLP, AoP, and total intensity; intensity is
+    registered against the event heatmap (see Implementation notes), and the winning crop is then
+    applied to DoLP and AoP to produce the final cropped output. Spatial upsampling or
+    downsampling may be necessary.
 
 Spatial crop should be centered with respect to the original spatial dimensions.
 
@@ -14,29 +16,31 @@ should all correspond to only one GT file.
 Input:
     - cropped_events_dir: Cropped, flat V2E-schema .hdf5 event files, produced upstream by
       raw_to_cropped_events.py (reads trimmed .raw recordings via the Metavision SDK, center-crops, and
-      writes this schema directly -- see that script's docstring). 
+      writes this schema directly -- see that script's docstring).
     - orig_gt_dir: FLIR .h5 files
 Output:
-    - output_gt_dir: Cropped and registered GT labels, stored as .npy files
-        Shape: (2, H, W) float32, where channel 0 --> DoLP and channel 1 --> AoP
+    - output_gt_dir:
+        - '{scene}.npy': Cropped and registered GT labels. Shape: (2, H, W) float32, where
+          channel 0 --> DoLP and channel 1 --> AoP.
+        - '{scene}.png': DoLP/AoP visualization of the same.
+        - '{variant}_comparison.png' (only if --plot_comparison is passed): registered GT
+          intensity and the event heatmap, plus their edge maps, for visually sanity-checking
+          registration quality.
+        - 'registration_report.csv': per-variant registration parameters, NCC score, and
+          cross-variant consistency flag.
 
 Implementation notes:
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
       frame) via a coarse grid search refined by a local continuous optimizer, maximizing normalized
-      cross-correlation (NCC) between Sobel-gradient edge maps (see compute_edge_map()) of the resized GT
-      intensity crop (total unpolarized intensity s0, not DoLP -- see load_and_average_gt()) and of a
-      event-count heatmap (ON+OFF combined, log1p-compressed and max-normalized to [0,1], computed
-      directly from the cropped event file -- see compute_event_heatmap()), rather than their raw pixel
-      values directly. GT intensity is used as the registration target (rather than DoLP) because it's
-      expected to correlate with event-count structure more directly, since events fire on log-intensity
-      changes; the winning crop parameters are then applied separately to the actual DoLP/AoP channels.
-      Edges (not raw pixel values) are scored because intensity brightness and event density still don't
-      reliably correspond in absolute terms (can be scaled or inverted), so scoring edges sidesteps that
-      assumption. NCC (not SSIM) is used to score the edge maps specifically because both are mostly
-      flat/zero background in practice -- windowed SSIM scores flat-vs-flat background agreement as
-      near-perfect, which was empirically found to let badly misaligned crops score almost as high as the
-      true alignment; global NCC doesn't have this failure mode since constant background regions
-      contribute no variance to the correlation.
+      cross-correlation (NCC, see _normalized_cross_correlation()) between Sobel-gradient edge maps (see
+      compute_edge_map()) of the resized GT intensity crop (total unpolarized intensity s0 -- see
+      load_and_average_gt()) and of the event-count heatmap (ON+OFF combined, log1p-compressed and
+      max-normalized to [0,1] -- see compute_event_heatmap()). GT intensity is used as the registration
+      target because it's expected to correlate with event-count structure more directly than
+      degree-of-polarization does, since events fire on log-intensity changes; the winning crop parameters
+      are then applied separately to the actual DoLP/AoP channels via apply_registration(). Edges (rather
+      than raw pixel values) are scored because intensity brightness and event density don't reliably
+      correspond in absolute terms.
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
       against their own event heatmap (the fitted registration parameters should agree across variants of
       the same scene), then reconciled to a single per-scene registration
@@ -67,25 +71,22 @@ from tqdm import tqdm
 TARGET_HW = (480, 640)  # (H, W) -- matches the fixed resolution the downstream UNet training
                         # pipeline expects (hardcoded the same way in eval.py / train_polarization_new.py)
 
-# "Something to test" tolerance: if per-variant registration parameters (crop_height, center_x,
-# center_y) spread by more than this fraction of TARGET_HW[0] across bias variants of the same
-# scene, a warning is logged. Adjustable.
+# Tolerance: if per-variant registration parameters (crop_height, center_x, center_y) spread by
+# more than this fraction of TARGET_HW[0] across bias variants of the same scene, a warning is
+# logged. Adjustable.
 CONSISTENCY_TOLERANCE_FRAC = 0.05
 
 # Gaussian sigma (pixels) used to smooth images before Sobel edge extraction in
-# compute_edge_map(), to reduce noise sensitivity in the gradient. Currently at 1.0 to test
-# NCC-based registration against GT intensity (rather than GT DoLP) with minimal smoothing --
-# note a prior experiment against GT DoLP found sigma=1 left edges too thin for the coarse grid
-# search in register_crop() (only ~200 samples) to reliably land near them, requiring sigma>=~5;
-# revisit if the same issue shows up against intensity. Not exposed as a CLI arg, same as
-# CONSISTENCY_TOLERANCE_FRAC.
+# compute_edge_map(), to reduce noise sensitivity in the gradient. Not exposed as a CLI arg, same
+# as CONSISTENCY_TOLERANCE_FRAC. Note: register_crop()'s coarse grid only samples ~200
+# (crop_height, center_x, center_y) combinations, so too small a sigma can leave edges thin enough
+# that the grid misses their basin of attraction entirely.
 EDGE_SIGMA = 1.0
 
-# Median filter window size (pixels) applied to each image before Gaussian smoothing + Sobel in
-# compute_edge_map(), to strip impulsive/salt-and-pepper-style noise (isolated noisy pixels in
-# DoLP, hot pixels in the event heatmap) that would otherwise show up as spurious high-gradient
-# edges after Sobel. Median filtering removes such outliers without blurring across true edges the
-# way Gaussian smoothing alone would. Not exposed as a CLI arg, same as CONSISTENCY_TOLERANCE_FRAC.
+# Median filter window size (pixels) used by compute_edge_map() when denoise=True, to strip
+# impulsive/salt-and-pepper-style noise (e.g. hot pixels in the event heatmap) before Sobel edge
+# extraction, without blurring across true edges the way Gaussian smoothing alone would. Not
+# exposed as a CLI arg, same as CONSISTENCY_TOLERANCE_FRAC.
 MEDIAN_FILTER_SIZE = 5
 
 
@@ -167,7 +168,7 @@ def compute_event_heatmap(x, y, target_hw=TARGET_HW, log_scale=True):
 
 
 # ---------------------------------------------------------------------------
-# GT loading: averaging, demosaicing, DoLP/AoP
+# GT loading: averaging, demosaicing, DoLP/AoP/intensity
 # ---------------------------------------------------------------------------
 
 def load_and_average_gt(flir_h5_path):
@@ -245,22 +246,24 @@ def _crop_and_resize(image, crop_height, center_x, center_y, target_hw):
     return resized.astype(np.float32)
 
 
-def compute_edge_map(image, sigma=EDGE_SIGMA, median_size=MEDIAN_FILTER_SIZE):
+def compute_edge_map(image, sigma=EDGE_SIGMA, median_size=MEDIAN_FILTER_SIZE, denoise=False):
     """
-    Median-filters `image` (strips impulsive/salt-and-pepper noise without blurring across true
-    edges), Gaussian-smooths the result, then computes its Sobel gradient magnitude,
+    Optionally median-filters `image` (strips impulsive/salt-and-pepper noise without blurring
+    across true edges), Gaussian-smooths the result, then computes its Sobel gradient magnitude,
     max-normalized to [0,1].
 
-    Registration matches structural edges instead of raw pixel values because GT DoLP and the
-    event-count heatmap share object silhouette/edges but not a reliable brightness
-    correspondence (DoLP can be near-inverted relative to event density) -- raw-pixel SSIM would
-    implicitly assume a correspondence that doesn't actually hold. The median-filter pre-pass
-    matters because noisy individual pixels (sensor noise in DoLP, hot pixels in the event
-    heatmap) otherwise produce spurious high-gradient "edges" after Sobel that have nothing to do
-    with real object silhouettes, and can throw off the NCC-based registration search.
+    Registration matches structural edges instead of raw pixel values because GT intensity and
+    the event-count heatmap share object silhouette/edges but not a reliable brightness
+    correspondence -- raw-pixel scoring would implicitly assume a correspondence that doesn't
+    actually hold.
+
+    `denoise` defaults to False (median filtering skipped) since the GT intensity image is a
+    clean averaged camera capture. Callers pass denoise=True for the event heatmap specifically:
+    its per-pixel event counts can have individual hot/noisy pixels that otherwise produce
+    spurious high-gradient "edges" after Sobel with nothing to do with real object silhouettes,
+    throwing off the NCC-based registration search.
     """
-    # denoised = median_filter(image, size=median_size)  # disabled for now, testing without it
-    denoised = image
+    denoised = median_filter(image, size=median_size) if denoise else image
     smoothed = gaussian(denoised, sigma=sigma, preserve_range=True)
     edges = sobel(smoothed)
     edges = edges / max(edges.max(), 1e-6)
@@ -272,11 +275,9 @@ def _normalized_cross_correlation(a, b):
     Global (whole-image) normalized cross-correlation -- i.e. Pearson correlation -- between two
     arrays of the same shape, in [-1, 1].
 
-    Used (instead of windowed SSIM) to score Sobel edge maps specifically: edge maps are mostly
-    flat/zero background (~97% in practice for these images), and windowed SSIM scores two flat
-    zero regions as near-perfect agreement, which lets badly misaligned crops score almost as
-    high as the true alignment purely from background agreement. NCC doesn't have this failure
-    mode -- a constant region contributes zero variance, so it can't inflate the correlation.
+    Chosen over a windowed similarity metric (e.g. SSIM) because edge maps are mostly flat/zero
+    background: a constant region contributes zero variance here, so it can't inflate the score
+    for a misaligned crop the way local-window matching over flat regions would.
     """
     a = a.ravel() - a.mean()
     b = b.ravel() - b.mean()
@@ -302,14 +303,14 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
 
     max_crop_h = min(native_h, native_w * target_h / target_w)
 
-    event_edges = compute_edge_map(event_heatmap)
+    event_edges = compute_edge_map(event_heatmap, denoise=True)
 
     def score(params):
         crop_h, cx, cy = params
         candidate = _crop_and_resize(gt_reference_full, crop_h, cx, cy, target_hw)
         if candidate is None:
             return -1.0
-        candidate_edges = compute_edge_map(candidate)
+        candidate_edges = compute_edge_map(candidate, denoise=False)
         return _normalized_cross_correlation(candidate_edges, event_edges)
 
     # Coarse grid: sweep crop height (i.e. scale), and at each height sweep a coarse grid of
@@ -399,8 +400,8 @@ def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=
     Sobel-gradient edge maps (see compute_edge_map()) -- i.e. what registration actually compares
     -- for visually sanity-checking both the raw inputs and the edge-based registration match.
     """
-    reference_edges = compute_edge_map(gt_reference)
-    heatmap_edges = compute_edge_map(event_heatmap)
+    reference_edges = compute_edge_map(gt_reference, denoise=False)
+    heatmap_edges = compute_edge_map(event_heatmap, denoise=True)
 
     fig, axes = plt.subplots(2, 2, figsize=(10, 10))
 
@@ -532,8 +533,9 @@ if __name__ == '__main__':
                         help='Directory to write cropped+registered GT .npy files, visualizations, '
                             'and the registration_report.csv consistency report')
     parser.add_argument('--plot_comparison', action='store_true',
-                        help='Off by default. If set, also saves a side-by-side plot of the '
-                            'registered GT DoLP and the event-count heatmap for each variant '
+                        help='Off by default. If set, also saves a 2x2 plot per variant of the '
+                            'registered GT intensity and the event-count heatmap, plus their edge '
+                            'maps, for visually sanity-checking registration quality '
                             '(<variant>_comparison.png) in output_gt_dir.')
     args = parser.parse_args()
     main(args)
