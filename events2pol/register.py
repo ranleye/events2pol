@@ -14,8 +14,7 @@ should all correspond to only one GT file.
 Input:
     - cropped_events_dir: Cropped, flat V2E-schema .hdf5 event files, produced upstream by
       raw_to_cropped_events.py (reads trimmed .raw recordings via the Metavision SDK, center-crops, and
-      writes this schema directly -- see that script's docstring). This script has no dependency on that
-      conversion step; it only reads the flat schema.
+      writes this schema directly -- see that script's docstring). 
     - orig_gt_dir: FLIR .h5 files
 Output:
     - output_gt_dir: Cropped and registered GT labels, stored as .npy files
@@ -24,11 +23,9 @@ Output:
 Implementation notes:
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
       frame) via a coarse grid search refined by a local continuous optimizer, maximizing SSIM between the
-      resized GT DoLP crop and a polarity-agnostic event-count heatmap (ON+OFF combined, log1p-compressed
+      resized GT DoLP crop and a event-count heatmap (ON+OFF combined, log1p-compressed
       and max-normalized to [0,1], computed directly from the cropped event file -- see
-      compute_event_heatmap()). Translation is included because the event camera and FLIR camera are two
-      independently-mounted cameras -- there's no reason to assume they're co-boresighted just because the
-      event-side crop is centered on its own sensor.
+      compute_event_heatmap()).
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
       against their own event heatmap (the fitted registration parameters should agree across variants of
       the same scene), then reconciled to a single per-scene registration
@@ -313,6 +310,27 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
     plt.close(fig)
 
 
+def save_comparison_plot(dolp, event_heatmap, output_path, title_suffix=""):
+    """
+    Saves a side-by-side plot of the registered GT DoLP crop and the event-count heatmap it was
+    registered against, for visually sanity-checking registration quality.
+    """
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+
+    im0 = axes[0].imshow(dolp, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im0, ax=axes[0], label="DoLP")
+    axes[0].set_title(f"Registered GT DoLP{title_suffix}")
+    axes[0].axis("off")
+
+    im1 = axes[1].imshow(event_heatmap, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im1, ax=axes[1], label="Event count (log1p, normalized)")
+    axes[1].set_title(f"Event heatmap{title_suffix}")
+    axes[1].axis("off")
+
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -336,6 +354,7 @@ def main(args):
         gt_dolp_full, gt_aop_full = load_and_average_gt(gt_path)
 
         variant_results = []
+        variant_heatmaps = {}
         for variant_path in variant_paths:
             variant_name = os.path.splitext(os.path.basename(variant_path))[0]
 
@@ -352,6 +371,8 @@ def main(args):
                 'center_y': cy,
                 'ssim': best_ssim,
             })
+            if args.plot_comparison:
+                variant_heatmaps[variant_name] = event_heatmap
 
         # Verify registration is consistent across bias variants of the same scene (all variants
         # should agree on roughly the same scale/translation).
@@ -384,6 +405,11 @@ def main(args):
 
         save_visualization(dolp, aop, os.path.join(args.output_gt_dir, scene_name + '.png'))
 
+        if args.plot_comparison:
+            for variant_name, event_heatmap in variant_heatmaps.items():
+                comparison_path = os.path.join(args.output_gt_dir, f'{variant_name}_comparison.png')
+                save_comparison_plot(dolp, event_heatmap, comparison_path, title_suffix=f' ({variant_name})')
+
     csv_path = os.path.join(args.output_gt_dir, 'registration_report.csv')
     fieldnames = ['scene', 'variant', 'crop_height', 'center_x', 'center_y', 'ssim', 'consistent']
     with open(csv_path, 'w', newline='') as f:
@@ -405,5 +431,9 @@ if __name__ == '__main__':
     parser.add_argument('--output_gt_dir', required=True,
                         help='Directory to write cropped+registered GT .npy files, visualizations, '
                             'and the registration_report.csv consistency report')
+    parser.add_argument('--plot_comparison', action='store_true',
+                        help='Off by default. If set, also saves a side-by-side plot of the '
+                            'registered GT DoLP and the event-count heatmap for each variant '
+                            '(<variant>_comparison.png) in output_gt_dir.')
     args = parser.parse_args()
     main(args)
