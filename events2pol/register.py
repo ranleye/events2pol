@@ -54,6 +54,7 @@ from typing import cast
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
+from scipy.ndimage import median_filter
 from scipy.optimize import minimize
 from skimage.filters import gaussian, sobel
 from skimage.transform import resize as sk_resize
@@ -75,6 +76,13 @@ CONSISTENCY_TOLERANCE_FRAC = 0.05
 # density to reliably land near the true registration. Not exposed as a CLI arg, same as
 # CONSISTENCY_TOLERANCE_FRAC.
 EDGE_SIGMA = 5.0
+
+# Median filter window size (pixels) applied to each image before Gaussian smoothing + Sobel in
+# compute_edge_map(), to strip impulsive/salt-and-pepper-style noise (isolated noisy pixels in
+# DoLP, hot pixels in the event heatmap) that would otherwise show up as spurious high-gradient
+# edges after Sobel. Median filtering removes such outliers without blurring across true edges the
+# way Gaussian smoothing alone would. Not exposed as a CLI arg, same as CONSISTENCY_TOLERANCE_FRAC.
+MEDIAN_FILTER_SIZE = 5
 
 
 # ---------------------------------------------------------------------------
@@ -225,16 +233,22 @@ def _crop_and_resize(image, crop_height, center_x, center_y, target_hw):
     return resized.astype(np.float32)
 
 
-def compute_edge_map(image, sigma=EDGE_SIGMA):
+def compute_edge_map(image, sigma=EDGE_SIGMA, median_size=MEDIAN_FILTER_SIZE):
     """
-    Gaussian-smooths `image` then computes its Sobel gradient magnitude, max-normalized to [0,1].
+    Median-filters `image` (strips impulsive/salt-and-pepper noise without blurring across true
+    edges), Gaussian-smooths the result, then computes its Sobel gradient magnitude,
+    max-normalized to [0,1].
 
     Registration matches structural edges instead of raw pixel values because GT DoLP and the
     event-count heatmap share object silhouette/edges but not a reliable brightness
     correspondence (DoLP can be near-inverted relative to event density) -- raw-pixel SSIM would
-    implicitly assume a correspondence that doesn't actually hold.
+    implicitly assume a correspondence that doesn't actually hold. The median-filter pre-pass
+    matters because noisy individual pixels (sensor noise in DoLP, hot pixels in the event
+    heatmap) otherwise produce spurious high-gradient "edges" after Sobel that have nothing to do
+    with real object silhouettes, and can throw off the NCC-based registration search.
     """
-    smoothed = gaussian(image, sigma=sigma, preserve_range=True)
+    denoised = median_filter(image, size=median_size)
+    smoothed = gaussian(denoised, sigma=sigma, preserve_range=True)
     edges = sobel(smoothed)
     edges = edges / max(edges.max(), 1e-6)
     return edges.astype(np.float32)
