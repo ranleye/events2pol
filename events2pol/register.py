@@ -22,10 +22,17 @@ Output:
 
 Implementation notes:
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
-      frame) via a coarse grid search refined by a local continuous optimizer, maximizing SSIM between the
-      resized GT DoLP crop and a event-count heatmap (ON+OFF combined, log1p-compressed
-      and max-normalized to [0,1], computed directly from the cropped event file -- see
-      compute_event_heatmap()).
+      frame) via a coarse grid search refined by a local continuous optimizer, maximizing normalized
+      cross-correlation (NCC) between Sobel-gradient edge maps (see compute_edge_map()) of the resized GT
+      DoLP crop and of a event-count heatmap (ON+OFF combined, log1p-compressed and max-normalized to
+      [0,1], computed directly from the cropped event file -- see compute_event_heatmap()), rather than
+      their raw pixel values directly -- DoLP brightness and event density don't reliably correspond (can
+      even be near-inverted), so scoring edges instead of raw intensity sidesteps that assumption. NCC
+      (not SSIM) is used to score the edge maps specifically because both are mostly flat/zero background
+      (~97% in practice) -- windowed SSIM scores flat-vs-flat background agreement as near-perfect,
+      which was empirically found to let badly misaligned crops score almost as high as the true
+      alignment; global NCC doesn't have this failure mode since constant background regions contribute
+      no variance to the correlation.
     - Multiple bias-variant files per scene (e.g. scene_0_CT_15/20/25) are each registered independently
       against their own event heatmap (the fitted registration parameters should agree across variants of
       the same scene), then reconciled to a single per-scene registration
@@ -48,7 +55,7 @@ import h5py
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import minimize
-from skimage.metrics import structural_similarity as ssim
+from skimage.filters import gaussian, sobel
 from skimage.transform import resize as sk_resize
 from tqdm import tqdm
 
@@ -59,6 +66,15 @@ TARGET_HW = (480, 640)  # (H, W) -- matches the fixed resolution the downstream 
 # center_y) spread by more than this fraction of TARGET_HW[0] across bias variants of the same
 # scene, a warning is logged. Adjustable.
 CONSISTENCY_TOLERANCE_FRAC = 0.05
+
+# Gaussian sigma (pixels) used to smooth images before Sobel edge extraction in
+# compute_edge_map(), to reduce noise sensitivity in the gradient. Deliberately not tiny (e.g. 1px):
+# the coarse grid search in register_crop() only samples ~200 (crop_height, center_x, center_y)
+# combinations, and thin (small-sigma) edges leave narrow basins of attraction that the coarse
+# grid can easily miss entirely; empirically, sigma>=~5 widens edges enough for the existing grid
+# density to reliably land near the true registration. Not exposed as a CLI arg, same as
+# CONSISTENCY_TOLERANCE_FRAC.
+EDGE_SIGMA = 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -209,26 +225,62 @@ def _crop_and_resize(image, crop_height, center_x, center_y, target_hw):
     return resized.astype(np.float32)
 
 
+def compute_edge_map(image, sigma=EDGE_SIGMA):
+    """
+    Gaussian-smooths `image` then computes its Sobel gradient magnitude, max-normalized to [0,1].
+
+    Registration matches structural edges instead of raw pixel values because GT DoLP and the
+    event-count heatmap share object silhouette/edges but not a reliable brightness
+    correspondence (DoLP can be near-inverted relative to event density) -- raw-pixel SSIM would
+    implicitly assume a correspondence that doesn't actually hold.
+    """
+    smoothed = gaussian(image, sigma=sigma, preserve_range=True)
+    edges = sobel(smoothed)
+    edges = edges / max(edges.max(), 1e-6)
+    return edges.astype(np.float32)
+
+
+def _normalized_cross_correlation(a, b):
+    """
+    Global (whole-image) normalized cross-correlation -- i.e. Pearson correlation -- between two
+    arrays of the same shape, in [-1, 1].
+
+    Used (instead of windowed SSIM) to score Sobel edge maps specifically: edge maps are mostly
+    flat/zero background (~97% in practice for these images), and windowed SSIM scores two flat
+    zero regions as near-perfect agreement, which lets badly misaligned crops score almost as
+    high as the true alignment purely from background agreement. NCC doesn't have this failure
+    mode -- a constant region contributes zero variance, so it can't inflate the correlation.
+    """
+    a = a.ravel() - a.mean()
+    b = b.ravel() - b.mean()
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(np.dot(a, b) / max(denom, 1e-12))
+
+
 def register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW):
     """
-    Searches (crop_height, center_x, center_y) to maximize SSIM between a resized crop of
-    gt_dolp_full and event_heatmap. Two stages: coarse grid over the whole valid range, then a
-    local gradient-free continuous refinement (Powell) from the best coarse point, for sub-pixel
-    precision.
+    Searches (crop_height, center_x, center_y) to maximize normalized cross-correlation (NCC, see
+    _normalized_cross_correlation()) between Sobel-edge maps (see compute_edge_map()) of a resized
+    crop of gt_dolp_full and of event_heatmap, rather than their raw pixel values directly. Two
+    stages: coarse grid over the whole valid range, then a local gradient-free continuous
+    refinement (Powell) from the best coarse point, for sub-pixel precision.
 
-    Returns (crop_height, center_x, center_y, best_ssim).
+    Returns (crop_height, center_x, center_y, best_ncc).
     """
     target_h, target_w = target_hw
     native_h, native_w = gt_dolp_full.shape
 
     max_crop_h = min(native_h, native_w * target_h / target_w)
 
+    event_edges = compute_edge_map(event_heatmap)
+
     def score(params):
         crop_h, cx, cy = params
         candidate = _crop_and_resize(gt_dolp_full, crop_h, cx, cy, target_hw)
         if candidate is None:
             return -1.0
-        return float(ssim(candidate, event_heatmap, data_range=1.0))
+        candidate_edges = compute_edge_map(candidate)
+        return _normalized_cross_correlation(candidate_edges, event_edges)
 
     # Coarse grid: sweep crop height (i.e. scale), and at each height sweep a coarse grid of
     # valid center positions.
@@ -312,20 +364,35 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
 
 def save_comparison_plot(dolp, event_heatmap, output_path, title_suffix=""):
     """
-    Saves a side-by-side plot of the registered GT DoLP crop and the event-count heatmap it was
-    registered against, for visually sanity-checking registration quality.
+    Saves a 2x2 grid: top row is the raw registered GT DoLP crop vs. the raw event-count heatmap;
+    bottom row is their Sobel-gradient edge maps (see compute_edge_map()) -- i.e. what
+    registration actually compares -- for visually sanity-checking both the raw inputs and the
+    edge-based registration match.
     """
-    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    dolp_edges = compute_edge_map(dolp)
+    heatmap_edges = compute_edge_map(event_heatmap)
 
-    im0 = axes[0].imshow(dolp, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im0, ax=axes[0], label="DoLP")
-    axes[0].set_title(f"Registered GT DoLP{title_suffix}")
-    axes[0].axis("off")
+    fig, axes = plt.subplots(2, 2, figsize=(10, 10))
 
-    im1 = axes[1].imshow(event_heatmap, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im1, ax=axes[1], label="Event count (log1p, normalized)")
-    axes[1].set_title(f"Event heatmap{title_suffix}")
-    axes[1].axis("off")
+    im00 = axes[0, 0].imshow(dolp, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im00, ax=axes[0, 0], label="DoLP")
+    axes[0, 0].set_title(f"Registered GT DoLP{title_suffix}")
+    axes[0, 0].axis("off")
+
+    im01 = axes[0, 1].imshow(event_heatmap, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im01, ax=axes[0, 1], label="Event count (log1p, normalized)")
+    axes[0, 1].set_title(f"Event heatmap{title_suffix}")
+    axes[0, 1].axis("off")
+
+    im10 = axes[1, 0].imshow(dolp_edges, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im10, ax=axes[1, 0], label="Edge magnitude")
+    axes[1, 0].set_title("DoLP edges")
+    axes[1, 0].axis("off")
+
+    im11 = axes[1, 1].imshow(heatmap_edges, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im11, ax=axes[1, 1], label="Edge magnitude")
+    axes[1, 1].set_title("Event heatmap edges")
+    axes[1, 1].axis("off")
 
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -362,14 +429,14 @@ def main(args):
 
             event_heatmap = compute_event_heatmap(x, y, target_hw=TARGET_HW)
 
-            crop_h, cx, cy, best_ssim = register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW)
+            crop_h, cx, cy, best_ncc = register_crop(gt_dolp_full, event_heatmap, target_hw=TARGET_HW)
             variant_results.append({
                 'scene': scene_name,
                 'variant': variant_name,
                 'crop_height': crop_h,
                 'center_x': cx,
                 'center_y': cy,
-                'ssim': best_ssim,
+                'ncc': best_ncc,
             })
             if args.plot_comparison:
                 variant_heatmaps[variant_name] = event_heatmap
@@ -411,7 +478,7 @@ def main(args):
                 save_comparison_plot(dolp, event_heatmap, comparison_path, title_suffix=f' ({variant_name})')
 
     csv_path = os.path.join(args.output_gt_dir, 'registration_report.csv')
-    fieldnames = ['scene', 'variant', 'crop_height', 'center_x', 'center_y', 'ssim', 'consistent']
+    fieldnames = ['scene', 'variant', 'crop_height', 'center_x', 'center_y', 'ncc', 'consistent']
     with open(csv_path, 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
