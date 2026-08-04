@@ -33,9 +33,10 @@ Implementation notes:
     - Registration searches 3 parameters (crop height/scale, plus the crop box's x/y center within the FLIR
       frame) via a coarse grid search refined by a local continuous optimizer, maximizing mutual
       information (MI, see _mutual_information()) between the resized GT intensity crop (total
-      unpolarized intensity s0 -- see load_and_average_gt()) and the event-count heatmap (ON+OFF
-      combined, log1p-compressed and max-normalized to [0,1] -- see compute_event_heatmap()), scored
-      directly on raw pixel/count values. GT intensity is used as the registration target because it's
+      unpolarized intensity s0, log1p-compressed and max-normalized to [0,1] -- see
+      load_and_average_gt()) and the event-count heatmap (ON+OFF combined, log1p-compressed and
+      max-normalized to [0,1] -- see compute_event_heatmap()), scored directly on raw pixel/count
+      values. GT intensity is used as the registration target because it's
       expected to correlate with event-count structure more directly than degree-of-polarization does,
       since events fire on log-intensity changes; the winning crop parameters are then applied
       separately to the actual DoLP/AoP channels via apply_registration(). MI (rather than a
@@ -65,6 +66,7 @@ from typing import cast
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 from scipy.ndimage import median_filter
 from scipy.optimize import minimize
 from skimage.transform import resize as sk_resize
@@ -83,12 +85,15 @@ CONSISTENCY_TOLERANCE_FRAC = 0.05
 # just downsampled ones -- the true registration may require zooming in tighter than target_h.
 MIN_CROP_SCALE = 0.5
 
+# Largest crop_height register_crop() will consider, as a fraction of native_h.
+MAX_CROP_SCALE = 0.4
+
 # Number of bins per axis for the 2D joint histogram used by _mutual_information(). Not exposed
 # as a CLI arg, same as CONSISTENCY_TOLERANCE_FRAC. Coarser than typical 8-bit-image MI use (e.g.
 # 256 bins) since both inputs here are continuous, noisy, [0,1]-normalized signals rather than
 # clean discrete pixel values -- too many bins makes the joint histogram sparse and the MI
 # estimate noisy; too few discards the structure MI needs to detect.
-MI_HISTOGRAM_BINS = 32
+MI_HISTOGRAM_BINS = 28
 
 # Median filter window size (pixels) applied to the event heatmap only (not GT intensity) before
 # MI scoring, to strip impulsive/salt-and-pepper-style noise (e.g. hot pixels) that would
@@ -179,7 +184,7 @@ def compute_event_heatmap(x, y, target_hw=TARGET_HW, log_scale=True):
 # GT loading: averaging, demosaicing, DoLP/AoP/intensity
 # ---------------------------------------------------------------------------
 
-def load_and_average_gt(flir_h5_path):
+def load_and_average_gt(flir_h5_path, log_scale=True):
     """
     Reads all frames from a FLIR polarization capture, averages the raw mosaic frames first
     (float64 accumulation for numerical stability), then demosaics once and computes DoLP+AoP
@@ -187,10 +192,14 @@ def load_and_average_gt(flir_h5_path):
 
     Demosaic pattern and AoP formula match read_aop.py exactly.
 
-    Also returns the total (unpolarized) intensity s0 = (i0+i45+i90+i135)/2, max-normalized to
-    [0,1] -- used as the registration target in main() instead of DoLP, since intensity structure
-    (what an event camera's log-intensity changes actually respond to) is expected to correlate
-    with event-count structure more directly than degree-of-polarization does.
+    Also returns the total (unpolarized) intensity s0 = (i0+i45+i90+i135)/2 -- used as the
+    registration target in main() instead of DoLP, since intensity structure (what an event
+    camera's log-intensity changes actually respond to) is expected to correlate with event-count
+    structure more directly than degree-of-polarization does. s0 is log1p-compressed by default
+    (mirroring compute_event_heatmap()'s treatment of event counts) before max-normalizing to
+    [0,1], since a handful of bright outlier pixels (e.g. specular highlights) can otherwise
+    dominate _mutual_information()'s adaptive joint-histogram binning and crowd the real,
+    lower-intensity scene structure into just a couple of bins.
 
     Returns (dolp, aop_rad, intensity) at native demosaiced resolution (e.g. 1024x1224), aop_rad
     in [0, pi), intensity in [0,1].
@@ -216,7 +225,8 @@ def load_and_average_gt(flir_h5_path):
     aop_rad = 0.5 * np.arctan2(s2, s1)
     aop_rad = np.where(aop_rad < 0, aop_rad + np.pi, aop_rad).astype(np.float32)
 
-    intensity = (s0 / max(s0.max(), 1e-6)).astype(np.float32)
+    intensity_raw = np.log1p(s0) if log_scale else s0
+    intensity = (intensity_raw / max(intensity_raw.max(), 1e-6)).astype(np.float32)
 
     return dolp, aop_rad, intensity
 
@@ -293,7 +303,9 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
     native_h, native_w = gt_reference_full.shape
 
     min_crop_h = target_h * MIN_CROP_SCALE
-    max_crop_h = min(native_h, native_w * target_h / target_w)
+    max_crop_h = min(native_h * MAX_CROP_SCALE, native_w * target_h / target_w)
+    if min_crop_h >= max_crop_h:
+        raise ValueError(f"Minimum crop height is greater than or equal to maximum crop height (min_crop_h: {min_crop_h:.3f}, max_crop_h: {max_crop_h:.3f}).\nPlease give a larger range.")
 
     event_heatmap_denoised = median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE)
 
@@ -308,10 +320,10 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
     # valid center positions.
     best_score = -1.0
     best_params = (float(min_crop_h), native_w / 2.0, native_h / 2.0)
-    for crop_h in np.linspace(min_crop_h, max_crop_h, 8):
+    for crop_h in np.linspace(min_crop_h, max_crop_h, 20):
         crop_w = crop_h * target_w / target_h
-        cx_range = np.linspace(crop_w / 2.0, native_w - crop_w / 2.0, 5)
-        cy_range = np.linspace(crop_h / 2.0, native_h - crop_h / 2.0, 5)
+        cx_range = np.linspace(crop_w / 2.0, native_w - crop_w / 2.0, 16)
+        cy_range = np.linspace(crop_h / 2.0, native_h - crop_h / 2.0, 16)
         for cx in cx_range:
             for cy in cy_range:
                 s = score((crop_h, cx, cy))
@@ -383,44 +395,62 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
+def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix="", *,
+                          gt_reference_full, crop_height, center_x, center_y, target_hw=TARGET_HW):
+    """
+    Saves a 2x4 grid: top row is the full-size GT reference image (DoLP or intensity -- see
+    reference_label and --registration_target in main()) with the registered crop region
+    outlined, the registered crop itself, the raw event-count heatmap, and the median-filtered
+    event heatmap actually used for scoring (see MEDIAN_FILTER_SIZE); bottom-left is the 2D joint
+    histogram of the registered crop vs. the denoised heatmap's pixel-intensity pairs
+    (log1p-scaled counts) -- i.e. what registration actually compares via mutual information --
+    and bottom-second-from-left reports the numeric MI score. A tight/structured joint histogram
+    indicates strong statistical dependency (good alignment); a diffuse/uniform one indicates
+    weak dependency.
 
-def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=""):
+    gt_reference_full, crop_height, center_x, center_y are the full-size image and winning
+    registration parameters (see register_crop()) needed to draw the crop-region rectangle.
+    reference_label names the GT reference channel (e.g. "DoLP" or "Intensity") for titles/labels.
     """
-    Saves a 2x3 grid: top row is the raw registered GT reference crop (currently GT intensity --
-    see main()) used for registration, the raw event-count heatmap, and the median-filtered event
-    heatmap actually used for scoring (see MEDIAN_FILTER_SIZE); bottom-left is the 2D joint
-    histogram of the GT reference vs. the denoised heatmap's pixel-intensity pairs (log1p-scaled
-    counts) -- i.e. what registration actually compares via mutual information -- and
-    bottom-middle reports the numeric MI score. A tight/structured joint histogram indicates
-    strong statistical dependency (good alignment); a diffuse/uniform one indicates weak
-    dependency.
-    """
+    reference_label = "Intensity"
+    
     event_heatmap_denoised = median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE)
     mi_score = _mutual_information(gt_reference, event_heatmap_denoised)
     hgram, _, _ = np.histogram2d(gt_reference.ravel(), event_heatmap_denoised.ravel(), bins=MI_HISTOGRAM_BINS)
 
-    fig, axes = plt.subplots(2, 3, figsize=(15, 10))
+    target_h, target_w = target_hw
+    crop_w = crop_height * target_w / target_h
+    rect_xy = (center_x - crop_w / 2.0, center_y - crop_height / 2.0)
 
-    im00 = axes[0, 0].imshow(gt_reference, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im00, ax=axes[0, 0], label="Intensity")
-    axes[0, 0].set_title(f"Registered GT Intensity{title_suffix}")
+    fig, axes = plt.subplots(2, 4, figsize=(20, 10))
+
+    im_full = axes[0, 0].imshow(gt_reference_full, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im_full, ax=axes[0, 0], label=reference_label)
+    axes[0, 0].add_patch(Rectangle(rect_xy, crop_w, crop_height,
+                                    edgecolor="red", facecolor="none", linewidth=2))
+    axes[0, 0].set_title(f"Full-size GT {reference_label}{title_suffix}")
     axes[0, 0].axis("off")
 
-    im01 = axes[0, 1].imshow(event_heatmap, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im01, ax=axes[0, 1], label="Event count (log1p, normalized)")
-    axes[0, 1].set_title(f"Event heatmap{title_suffix}")
+    im00 = axes[0, 1].imshow(gt_reference, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im00, ax=axes[0, 1], label=reference_label)
+    axes[0, 1].set_title(f"Registered GT {reference_label}{title_suffix}")
     axes[0, 1].axis("off")
 
-    im02 = axes[0, 2].imshow(event_heatmap_denoised, cmap="viridis", vmin=0, vmax=1)
-    fig.colorbar(im02, ax=axes[0, 2], label="Event count (log1p, normalized)")
-    axes[0, 2].set_title(f"Event heatmap (denoised){title_suffix}")
+    im01 = axes[0, 2].imshow(event_heatmap, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im01, ax=axes[0, 2], label="Event count (log1p, normalized)")
+    axes[0, 2].set_title(f"Event heatmap{title_suffix}")
     axes[0, 2].axis("off")
+
+    im02 = axes[0, 3].imshow(event_heatmap_denoised, cmap="viridis", vmin=0, vmax=1)
+    fig.colorbar(im02, ax=axes[0, 3], label="Event count (log1p, normalized)")
+    axes[0, 3].set_title(f"Event heatmap (denoised){title_suffix}")
+    axes[0, 3].axis("off")
 
     im10 = axes[1, 0].imshow(
         np.log1p(hgram).T, origin="lower", cmap="viridis", aspect="auto", extent=[0, 1, 0, 1],
     )
     fig.colorbar(im10, ax=axes[1, 0], label="log(1 + joint count)")
-    axes[1, 0].set_xlabel("GT intensity")
+    axes[1, 0].set_xlabel(f"GT {reference_label}")
     axes[1, 0].set_ylabel("Event heatmap (denoised)")
     axes[1, 0].set_title("Joint histogram (what MI compares)")
 
@@ -429,9 +459,11 @@ def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=
                      ha="center", va="center", fontsize=14, transform=axes[1, 1].transAxes)
 
     axes[1, 2].axis("off")
+    axes[1, 3].axis("off")
 
     fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
+
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +546,9 @@ def main(args):
             for variant_name, event_heatmap in variant_heatmaps.items():
                 comparison_path = os.path.join(args.output_gt_dir, f'{variant_name}_comparison.png')
                 save_comparison_plot(intensity_registered, event_heatmap, comparison_path,
-                                      title_suffix=f' ({variant_name})')
+                                      title_suffix=f' ({variant_name})',
+                                      gt_reference_full=gt_intensity_full,
+                                      crop_height=median_crop_h, center_x=median_cx, center_y=median_cy)
 
     csv_path = os.path.join(args.output_gt_dir, 'registration_report.csv')
     fieldnames = ['scene', 'variant', 'crop_height', 'center_x', 'center_y', 'mi', 'consistent']
