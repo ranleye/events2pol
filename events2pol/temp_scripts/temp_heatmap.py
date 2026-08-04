@@ -1,19 +1,20 @@
+import sys
+import os
+
+# events2pol dir
+target_dir = os.path.dirname(os.getcwd())
+sys.path.insert(0, target_dir)
+
 import argparse
-import csv
-import glob
 from pathlib import Path
-import re
 from typing import cast
 
-import h5py
-import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
 from scipy.ndimage import median_filter
 from scipy.optimize import minimize
 from skimage.transform import resize as sk_resize
 
-from register import read_v2e_hdf5, compute_event_heatmap
+from events2pol.register import read_v2e_hdf5, compute_event_heatmap
 
 # EVK4 full resolution
 HW = (480, 640)
@@ -46,7 +47,6 @@ def main(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description = 'N/A')
-    # args here
     parser.add_argument('--input_dir', required=True)
     parser.add_argument('--output_path', required=True)
     args = parser.parse_args()

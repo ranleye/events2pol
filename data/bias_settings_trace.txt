@@ -1,0 +1,50 @@
+Events to Polarization on  main [!?] via 🐍 v3.12.12 (.venv-metavision) 
+❯ MV_LOG_FILE=/var/log/mysensor/metavision.log MV_LOG_LEVEL=TRACE python events2pol/temp_scripts/temp_record.py --o data/orig_events/scene_80 --n scene_80 --bias-diff-off -35 --bias-diff-on -35 --bias-fo 55 --bias-hpf 25
+/Users/studio-05/Documents/Events to Polarization/.venv-metavision/lib/python3.12/site-packages/requests/__init__.py:113: RequestsDependencyWarning: urllib3 (2.7.0) or chardet (7.4.3)/charset_normalizer (3.4.9) doesn't match a supported version!
+  warnings.warn(
+[HAL][TRACE] Opening camera with serial: 
+[HAL][TRACE] Loading plugins 
+[HAL][TRACE]   Setting up search paths 
+[HAL][TRACE]     Adding plugin search path: /Users/studio-05/Documents/Events to Polarization/openeb-5.3.0/build/lib/metavision/hal/plugins 
+[HAL][TRACE]   Loading plugins... 
+[HAL][TRACE]     [hal_plugin_prophesee] (Prophesee) 2 camera discoveries 1 file discoveries
+[HAL][TRACE]   Found 1 plugins 
+[HAL][TRACE]   Plugin [hal_plugin_prophesee] (Prophesee) matches the serial
+[HAL][TRACE]     Camera discovery Metavision::Fx3CameraDiscovery 
+[HAL][TRACE] EVK1 libusb BC: libusb_get_device_list found 6 devices 
+[HAL][TRACE]         -> cannot open the serial 
+[HAL][TRACE]     Camera discovery Metavision::TzCameraDiscovery 
+[HAL][TRACE] libusb BC: libusb_get_device_list found 6 devices 
+[HAL][TRACE] Claimed interface 0 of EVK4 
+[HAL][TRACE] Create board command for EVK4 00052089 ( 4b4 : f5 ) 
+[HAL][TRACE] EVK4 has 1 Treuzell devices 
+[HAL][TRACE] CCam5 Imx636 Event-Based Camera is compatible with psee,ccam5_imx636 
+[HAL][TRACE] CCam5 Imx636 Event-Based Camera is compatible with psee,ccam5_gen42 
+[HAL][TRACE] Got 3 build method(s) for CCam5 Imx636 Event-Based Camera 
+[HAL][TRACE] Register board command for EVK4 00052089 ( 4b4 : f5 ) 
+[HAL][TRACE] CCam5 Imx636 Event-Based Camera is compatible with psee,ccam5_imx636 
+[HAL][TRACE] CCam5 Imx636 Event-Based Camera is compatible with psee,ccam5_gen42 
+[HAL][TRACE] Got 3 build method(s) for CCam5 Imx636 Event-Based Camera 
+[HAL][TRACE] Dev 0 name: CCam5 Imx636 Event-Based Camera 
+[HAL][TRACE] Gen41 ERC Init 
+[HAL][TRACE] register name: bias_fo , factory default: 89 , current value: 89 , diff: 0 , value range: [ -35 ,  55 ] 
+[HAL][TRACE] register name: bias_hpf , factory default: 0 , current value: 0 , diff: 0 , value range: [ 0 ,  120 ] 
+[HAL][TRACE] register name: bias_diff_on , factory default: 96 , current value: 96 , diff: 0 , value range: [ -85 ,  140 ] 
+[HAL][TRACE] register name: bias_diff , factory default: 77 , current value: 77 , diff: 0 , value range: [ -25 ,  23 ] 
+[HAL][TRACE] register name: bias_diff_off , factory default: 51 , current value: 51 , diff: 0 , value range: [ -35 ,  190 ] 
+[HAL][TRACE] register name: bias_refr , factory default: 20 , current value: 20 , diff: 0 , value range: [ -20 ,  235 ] 
+[HAL][TRACE]         -> can open the serial 
+-- Setting manual biases: {'bias_diff_off': -35, 'bias_diff_on': -35, 'bias_fo': 55, 'bias_hpf': 25} --
+[HAL][TRACE] register name: bias_diff_off , factory default: 51 , current value: 51 , diff: 0 , value range: [ -35 ,  190 ] 
+[HAL][TRACE] register name: bias_diff_off , factory default: 51 , current value: 16 , diff: -35 , value range: [ -35 ,  190 ] 
+[HAL][TRACE] register name: bias_diff_on , factory default: 96 , current value: 96 , diff: 0 , value range: [ -85 ,  140 ] 
+[HAL][TRACE] register name: bias_diff_on , factory default: 96 , current value: 61 , diff: -35 , value range: [ -85 ,  140 ] 
+[HAL][TRACE] register name: bias_fo , factory default: 89 , current value: 89 , diff: 0 , value range: [ -35 ,  55 ] 
+[HAL][TRACE] register name: bias_fo , factory default: 89 , current value: 144 , diff: 55 , value range: [ -35 ,  55 ] 
+[HAL][TRACE] register name: bias_hpf , factory default: 0 , current value: 0 , diff: 0 , value range: [ 0 ,  120 ] 
+[HAL][TRACE] register name: bias_hpf , factory default: 0 , current value: 25 , diff: 25 , value range: [ 0 ,  120 ] 
+Recording to data/orig_events/scene_80/scene_80_260804_102229.raw
+[HAL][TRACE] poll thread running 
+[HAL][TRACE] libusb data transfer was cancelled 
+[HAL][TRACE] poll thread shutting down 
+[HAL][TRACE] Released interface 0 on EVK4 
