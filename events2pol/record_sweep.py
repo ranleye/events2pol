@@ -333,9 +333,6 @@ def main():
               f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
         set_biases(device, **manual_biases)
 
-    # # 7/13: Stage angle = 0 corresponds to AoP = 128.34 deg
-    #          Stage angle = 51.66 --> 179.95 deg
-
     time.sleep(1)
     stage.set_angle(51.33)
     
@@ -404,8 +401,6 @@ def main():
     #     plot_event_rate(trimmed_path, t0=start_ts)
     # plt.show()
 
-
-    # Cleanup (not needed?)
     del device
 
 
