@@ -26,6 +26,10 @@ def parse_args():
         '--bias-fo', type=int, default=None, help="Manually set bias_fo (applied after --bias-file, if both given)")
     parser.add_argument(
         '--bias-hpf', type=int, default=None, help="Manually set bias_hpf (applied after --bias-file, if both given)")
+    parser.add_argument(
+        '-d', '--duration', type=float, default=None,
+        help="Recording duration in seconds. If not set, recording continues until the window is "
+             "closed manually (Esc/Q or the close button).")
     args = parser.parse_args()
     return args
 
@@ -80,11 +84,53 @@ def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias
         if value is not None:
             i_ll_biases.set(bias_name, value)
 
-def record_events(device, log_path):
+def print_bias_trace_summary(bias_log_path, max_wait_s=3.0, poll_interval_s=0.2):
+    """
+    Prints the bias-register lines (factory default, current value, diff from default, and valid
+    offset range) from the native HAL trace log at bias_log_path. The HAL plugin emits one such
+    line per register automatically at device-open time (showing the factory-default/power-on
+    state) and again for each register touched by I_LL_Biases.set() (showing the read-back value
+    that actually landed) -- see main()'s MV_LOG_LEVEL/MV_LOG_FILE setup.
+
+    Bias-set commands appear to be processed over USB via a background thread -- I_LL_Biases.set()
+    returns once the command is queued, not once the hardware round-trip (and its trace line) has
+    completed -- so the file can still be gaining lines for a moment after set_biases() returns,
+    even though each line is flushed to disk as soon as it's actually written. Polls for up to
+    max_wait_s, stopping early once the matched line count stops changing across two checks.
+    """
+    def read_bias_lines():
+        if not os.path.exists(bias_log_path):
+            return []
+        with open(bias_log_path, "r", errors="replace") as f:
+            return [line.strip() for line in f if "register name:" in line]
+
+    deadline = time.time() + max_wait_s
+    bias_lines = read_bias_lines()
+    while time.time() < deadline:
+        time.sleep(poll_interval_s)
+        new_lines = read_bias_lines()
+        if new_lines == bias_lines:
+            break  # stabilized -- no new lines arrived over the last poll_interval_s
+        bias_lines = new_lines
+
+    if not bias_lines:
+        print(f"-- No bias register trace lines found in {bias_log_path} after waiting "
+              f"{max_wait_s}s -- check the file directly --")
+        return
+
+    print(f"-- Bias register trace (factory default / current value / diff / valid offset range), "
+          f"from {bias_log_path} --")
+    for line in bias_lines:
+        print(f"   {line}")
+
+def record_events(device, log_path, duration=None):
     """
     ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
     recording. Used afterwards to correlate wall-clock time (from monitor_motion) to the event
     camera's own timestamp domain. Only read by the caller after this thread has been joined.
+
+    duration: if set, recording stops automatically after this many seconds (in addition to the
+    existing manual Esc/Q/close-button stop). If None, recording continues until stopped manually.
     """
     if device.get_i_events_stream():
         print(f'Recording to {log_path}')
@@ -112,13 +158,18 @@ def record_events(device, log_path):
 
         event_frame_gen.set_output_callback(on_cd_frame_cb)
 
+        start_time = time.time()
+
         # Process events
         for evs in mv_iterator:
             # Dispatch system events to the window
             EventLoop.poll_and_dispatch()
             event_frame_gen.process_events(evs)
 
-            if window.should_close():
+            timed_out = duration is not None and time.time() - start_time >= duration
+            if window.should_close() or timed_out:
+                if timed_out:
+                    print(f"-- Reached duration limit of {duration}s, stopping recording --")
                 # Stop the recording
                 device.get_i_events_stream().stop_log_raw_data()
                 break
@@ -126,6 +177,23 @@ def record_events(device, log_path):
 def main():
     """ Main """
     args = parse_args()
+
+    # Trace bias register changes (factory default, current value, diff from default, and valid
+    # offset range) to a log file, by configuring Metavision's native HAL logger via env vars --
+    # equivalent to running with `MV_LOG_FILE=... MV_LOG_LEVEL=TRACE python3 temp_record.py ...`
+    # by hand (see data/bias_settings_trace.txt for a manually-captured example), just built in so
+    # it happens on every run without remembering the incantation. setdefault() so an externally
+    # set MV_LOG_FILE/MV_LOG_LEVEL (e.g. still using the env-var invocation directly) takes
+    # precedence over this default. The logger reads these env vars lazily on its first log call
+    # (sdk/modules/base/cpp/src/log.cpp's gLogLevelEnvRead/gLogStreamEnvRead once-only guards) --
+    # in practice triggered by initiate_device() below -- so this only needs to be set before that
+    # call, not before the imports at the top of this file.
+    log_dir = args.output_dir if args.output_dir else "."
+    os.makedirs(log_dir, exist_ok=True)
+    bias_log_path = os.path.join(
+        log_dir, f"{args.name}_bias_trace_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".log")
+    os.environ.setdefault("MV_LOG_LEVEL", "TRACE")
+    os.environ.setdefault("MV_LOG_FILE", bias_log_path)
 
     # HAL Device on live camera
     device = initiate_device("")
@@ -147,13 +215,18 @@ def main():
               f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
         set_biases(device, **manual_biases)
 
+    # Bias-set calls above are flushed to bias_log_path immediately (see
+    # print_bias_trace_summary()'s docstring), so it's already complete by this point -- print it
+    # now, before recording, so a bad bias value is obvious before spending time on a recording.
+    print_bias_trace_summary(bias_log_path)
+
     time.sleep(1)
 
     log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
     if args.output_dir != "":
         log_path = os.path.join(args.output_dir, log_path)
 
-    record_events(device, log_path)
+    record_events(device, log_path, duration=args.duration)
 
     # Cleanup
     del device
