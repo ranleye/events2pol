@@ -19,6 +19,14 @@ import statistics
 import numpy as np
 import matplotlib.pyplot as plt
 
+# Open questions:
+# 1. Should I combine positions and ts_samples? Unsure about the implications for computational
+#       load of convert_positions
+
+# BSC203-specific parameters (for converting stepper positions --> angles)
+
+# LP angle offset (LP zero angle in stage's frame, determined via calibration)
+
 def record_events(device, log_path, recording_started, ts_samples):
     """
     ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
@@ -71,18 +79,50 @@ def record_events(device, log_path, recording_started, ts_samples):
         # Regardless of whether exception occurred, set event so that angle_sweep resumes
         recording_started.set()
 
-def angle_sweep(stage, dest_angle, recording_started):
+def angle_sweep(stage, dest_angle, recording_started, stopped_moving):
     """
     Assumes stage has already been homed and is positioned at correct starting angle.
 
     Input:
         dest_angle - Destination angle (in deg)
     """
+    # Begin moving after recording started
     recording_started.wait()
     stage.set_angle(dest_angle)
+    stopped_moving.set()
     return
 
+def log_positions(stage, positions, recording_started, stopped_moving, poll_interval=0.015):
+    # Logs (host_time, position) series over the course of a recording
+
+    recording_started.wait()
+
+    while not stopped_moving.is_set():
+        positions.append((time.time(), stage.status['position']))
+        time.sleep(poll_interval)
+
+    print(f"Logged {len(positions)} positions total.")
+
+    return
+
+def convert_positions(positions, ts_samples):
+    """
+    Converts timestamps and positions as a pre-processing step.
+    1. Wall-clock time --> EVS time
+    2. Stepper position --> LP angle (in deg)
+    """
+    if len(ts_samples) > 0 and len(positions) > 0:
+        offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
+    else:
+        raise ValueError("positions and/or ts_samples is empty. Nothing to convert.")
+    
+    # TODO: Implement the rest of this
+
+    raise NotImplementedError
+
 def record_angle_sweep(biases, start_angle, end_angle):
+    # --- INITIALIZATION ---
+
     # Device initialization
     instruments.init_logger("INFO")
     stage = instruments.BSC203_HDR50()
@@ -108,17 +148,22 @@ def record_angle_sweep(biases, start_angle, end_angle):
     # Once end angle is reached, stop recording
     threads = []
     recording_started = threading.Event()
+    stopped_moving = threading.Event()
+    positions = []
+
     ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
-    motion_bounds = {}    # 'start'/'stop' host_time values, filled in by monitor_motion
 
     log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
     if args.output_dir != "":
         log_path = os.path.join(args.output_dir, log_path)
 
-    # TODO: Log stage position through status, trim recording based on converted position
-    t1 = threading.Thread(target=angle_sweep, args=(stage, 231.33, recording_started))
+    # --- RECORDING ---
+
+    t1 = threading.Thread(target=angle_sweep, args=(stage, real_end, recording_started, stopped_moving))
     threads.append(t1)
-    t2 = threading.Thread(target=monitor_motion, args=(stage, motion_bounds, recording_started))
+
+    # If rotation rate varies slowly (i.e. is stable), consider setting poll_interval > 0.015
+    t2 = threading.Thread(target=log_positions, args=(stage, positions, recording_started, stopped_moving))
     threads.append(t2)
 
     for t in threads:
@@ -131,7 +176,20 @@ def record_angle_sweep(biases, start_angle, end_angle):
 
     print("-- Recording complete --")
 
-    # Trim recording based on recorded positions and timestamps
+    # --- PROCESSING ---
+
+    # Process position data
+    # 1. Wall-clock time --> EVS time
+    # 2. Stepper position --> LP angle (in deg)
+
+    # To get the position of an event, use np.interp(event_ts, )
+    # Note: I'm not sure if calling np.interp on >50 million events is a good idea. I'll first try
+    # estimating the EVS timestamp of the rotation boundary and selecting a large block of N events
+    # surrounding that timestamp.
+
+    # Split the recorded events by position, into 180 deg rotation blocks. Trim the ends.
+    # Note: We don't have to determine where the motion started and stopped because we purposefully
+    # kept the actual angle range larger than the range of interest.
 
     # Correlate monitor_motion's wall-clock motion start/stop times to the event camera's own
     # (unshifted) timestamp domain, using the (host_time, event_ts) samples gathered during
@@ -139,7 +197,7 @@ def record_angle_sweep(biases, start_angle, end_angle):
     # across all samples rather than relying on a single nearest-neighbor lookup.
     trimmed_path = None
     start_ts = None
-    if 'start' in motion_bounds and 'stop' in motion_bounds and len(ts_samples) > 0:
+    if len(ts_samples) > 0:
         offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
         start_ts = (motion_bounds['start'] - offset) * 1e6
         end_ts = (motion_bounds['stop'] - offset) * 1e6
@@ -215,53 +273,6 @@ def monitor_motion(stage, motion_bounds, recording_started, poll_interval=0.015,
         time.sleep(poll_interval)
     motion_bounds['stop'] = time.time()
     return
-
-def plot_event_rate(full_raw_path, delta_t=100000, t0=None):
-    """
-    t0: reference timestamp (in the raw file's own, unshifted microsecond domain) treated as
-    time zero for the plot's x-axis. Defaults to the timestamp of the first event in the file.
-    Pass the same absolute start_ts used for trim_raw_recording() to compare a full and a
-    trimmed recording on the same time axis.
-    """
-    event_rates = []
-    first_of_first_ts = None
-    first_of_last_ts = None
-
-    for ev in EventsIterator(input_path=full_raw_path, delta_t=delta_t, do_time_shifting=False):
-        rate = ev.size / (delta_t * 1e-6)
-        event_rates.append(rate)
-
-        if ev.size == 0:
-            continue  # empty slice: no timestamps to read
-
-        # Track first timestamps of first and last (non-empty) event slices
-        if first_of_first_ts is None:
-            first_of_first_ts = ev['t'][0]
-        first_of_last_ts = ev['t'][0]
-
-    if first_of_first_ts is None or first_of_last_ts is None:
-        print(f"-- plot_event_rate: '{full_raw_path}' contains no events, nothing to plot --")
-        return None, None
-
-    print(f"-- {full_raw_path}: events span [{first_of_first_ts}, {first_of_last_ts}] us --")
-
-    if t0 is None:
-        t0 = first_of_first_ts
-
-    event_rate_arr = np.array(event_rates)
-    # len(event_rates) covers every slice (including empty ones); first/last_ts only reflect
-    # non-empty slices, but linspace-ing across the full slice count keeps it aligned with x.
-    x = np.linspace(first_of_first_ts, first_of_last_ts, len(event_rates))
-    x = (x - t0) * 1e-6  # relative time, in seconds, from t0
-
-    fig, ax = plt.subplots()
-    ax.plot(x, event_rate_arr)
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Event rate (events/s)")
-    ax.set_title("Event Rate over Time")
-    ax.grid(True)
-
-    return fig, ax
 
 def position_based_trim(full_raw_path, trimmed_raw_path, start_position, end_position, delta_t=100000):
     """
