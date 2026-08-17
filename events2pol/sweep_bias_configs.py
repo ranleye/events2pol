@@ -96,7 +96,7 @@ def log_positions(stage, positions, recording_started, stopped_moving, poll_inte
 
     return
 
-def monitor_motion(stage, recording_started, stopped_moving, poll_interval=0.015, debounce=2, max_wait_s=30.0):
+def monitor_motion(stage, recording_started, stopped_moving, poll_interval=0.015, debounce=2, max_wait_s=100.0):
     """
     Polls the stage's live status flags to timestamp (in host wall-clock time) exactly when
     physical motion starts and stops, independent of set_angle()'s own ~300-700ms polling slop.
@@ -200,14 +200,14 @@ def main(args):
     # HAL Device on live camera
     device = initiate_device("")
 
-    num_periods = 10
+    num_periods = 8
 
     # Set recording configuration
     config = {}
     config['scene_name'] = args.name
-    config['start_angle'] = 0
+    config['start_angle'] = 51.33
     config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
-    config['max_record_duration'] = 80.0        # Make sure this makes sense given num_periods
+    config['max_record_duration'] = 100.0        # Make sure this makes sense given num_periods
 
     # Set bias ranges
     diff_max = -15
@@ -235,6 +235,7 @@ def main(args):
 
     diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
 
+    count = 0
     for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel(), diff_on_vals.ravel(), fo_vals.ravel(), hpf_vals.ravel()):
         # Set biases
         manual_biases = {
@@ -250,12 +251,16 @@ def main(args):
         
         full_name = f'{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}'
         log_path = f'{full_name}_events.raw'
+        positions_path = f'{full_name}_positions.npy'
+        ts_samples_path = f'{full_name}_ts_samples.npy'
         if args.output_dir != "":
             log_path = os.path.join(args.output_dir, log_path)
+            positions_path = os.path.join(args.output_dir, positions_path)
+            ts_samples_path = os.path.join(args.output_dir, ts_samples_path)
 
         positions, ts_samples = record_angle_sweep(config, stage, device, log_path)     # Returns lists of tuples
-        np.save(f'{full_name}_positions.npy', np.array(positions))
-        np.save(f'{full_name}_ts_samples.npy', np.array(ts_samples))
+        np.save(positions_path, np.array(positions))
+        np.save(ts_samples_path, np.array(ts_samples))
 
         # Save csv containing start_angle and num_periods
         other_data = {
@@ -264,7 +269,11 @@ def main(args):
         }
         df = pd.DataFrame([other_data])
         df.to_csv(f'{full_name}_other_data.csv', index=False)
+        print("Results saved.")
 
+        count += 1
+        if count == 1:
+            break
     del device
 
 if __name__ == "__main__":
