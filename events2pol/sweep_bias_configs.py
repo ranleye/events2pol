@@ -5,29 +5,15 @@ Note: Ensure that EVS focus is calibrated before running.
 from metavision_core.event_io.raw_reader import initiate_device
 from metavision_core.event_io import EventsIterator
 from metavision_sdk_core import PeriodicFrameGenerationAlgorithm, ColorPalette
-from metavision_sdk_ui import EventLoop, BaseWindow, MTWindow, UIAction, UIKeyEvent
+from metavision_sdk_ui import EventLoop, BaseWindow, MTWindow, UIKeyEvent
 from bsl_universal import instruments
-from metavision_sdk_stream import RAWEvt2EventFileWriter
-
 
 import time
 import threading
-import logging
 import argparse
 import os
-import statistics
 import numpy as np
-import matplotlib.pyplot as plt
-
-# Open questions:
-# 1. Should I combine positions and ts_samples? Unsure about the implications for computational
-#       load of convert_positions
-
-# BSC203-specific parameters (for converting stepper positions --> angles)
-MOTOR_STAGE_RATIO=66
-MOTOR_FREV_STEP=409600
-
-# LP angle offset (LP zero angle in stage's frame, determined via calibration)
+import pandas as pd
 
 def record_events(device, log_path, recording_started, stopped_moving, ts_samples, max_duration):
     """
@@ -74,7 +60,10 @@ def record_events(device, log_path, recording_started, stopped_moving, ts_sample
                 if len(evs) > 0:
                     ts_samples.append((time.time(), evs['t'][-1]))
 
-                if stopped_moving.is_set() or window.should_close() or (time.time() - start_time) > max_duration:
+                reached_timeout = (time.time() - start_time) > max_duration
+                if stopped_moving.is_set() or window.should_close() or reached_timeout:
+                    if reached_timeout:
+                        print("Recording time reached max_duration --- Stopping recording.")
                     # Stop the recording
                     device.get_i_events_stream().stop_log_raw_data()
                     break
@@ -82,7 +71,7 @@ def record_events(device, log_path, recording_started, stopped_moving, ts_sample
         # Regardless of whether exception occurred, set event so that angle_sweep resumes
         recording_started.set()
 
-def angle_sweep(stage, dest_angle, recording_started, stopped_moving):
+def angle_sweep(stage, dest_angle, recording_started):
     """
     Assumes stage has already been homed and is positioned at correct starting angle.
 
@@ -92,7 +81,6 @@ def angle_sweep(stage, dest_angle, recording_started, stopped_moving):
     # Begin moving after recording started
     recording_started.wait()
     stage.set_angle(dest_angle)
-    stopped_moving.set()
     return
 
 def log_positions(stage, positions, recording_started, stopped_moving, poll_interval=0.015):
@@ -108,6 +96,46 @@ def log_positions(stage, positions, recording_started, stopped_moving, poll_inte
 
     return
 
+def monitor_motion(stage, recording_started, stopped_moving, poll_interval=0.015, debounce=2, max_wait_s=30.0):
+    """
+    Polls the stage's live status flags to timestamp (in host wall-clock time) exactly when
+    physical motion starts and stops, independent of set_angle()'s own ~300-700ms polling slop.
+
+    Safe to run concurrently with angle_sweep()'s blocking set_angle() call: bsl_universal's
+    underlying driver refreshes stage.status from its own background thread with no locking
+    around it, and this function only ever reads that dict, never writes to the serial port.
+
+    """
+    recording_started.wait()
+
+    def is_moving():
+        return bool(stage.status['moving_forward'] or stage.status['moving_reverse'])
+
+    # Wait for motion to start
+    t_wait_start = time.time()
+    consecutive = 0
+    while consecutive < debounce:
+        if time.time() - t_wait_start > max_wait_s:
+            print("monitor_motion: timed out waiting for stage to start moving")
+            stopped_moving.set()
+            return
+        consecutive = consecutive + 1 if is_moving() else 0
+        time.sleep(poll_interval)
+
+    # Wait for motion to stop
+    t_wait_start = time.time()
+    consecutive = 0
+    while consecutive < debounce:
+        if time.time() - t_wait_start > max_wait_s:
+            print("monitor_motion: timed out waiting for stage to stop moving")
+            stopped_moving.set()
+            return
+        consecutive = consecutive + 1 if not is_moving() else 0
+        time.sleep(poll_interval)
+
+    stopped_moving.set()
+    return
+
 def record_angle_sweep(config, stage, device, log_path):
     """
     Assumes stepper controller and EVK4 have already been initialized.
@@ -117,8 +145,10 @@ def record_angle_sweep(config, stage, device, log_path):
     real_start = config['start_angle'] - 5.0
     real_end = config['end_angle'] + 5.0
 
-    # Set HDR50 to start angle
-    stage.set_angle(real_start)
+    # Set HDR50 to start angle, homing beforehand
+    stage.set_angle(real_start, precision=True)
+
+    print(f"Starting position (raw): {stage.status['position']}")       # Remove this later
 
     threads = []
     positions = []         # (host_time, position)
@@ -126,14 +156,13 @@ def record_angle_sweep(config, stage, device, log_path):
     recording_started = threading.Event()
     stopped_moving = threading.Event()
 
-    # --- RECORDING ---
-
-    t1 = threading.Thread(target=angle_sweep, args=(stage, real_end, recording_started, stopped_moving))
-    threads.append(t1)
-
+    t1 = threading.Thread(target=angle_sweep, args=(stage, real_end, recording_started))
     # If rotation rate varies slowly (i.e. is stable), consider setting poll_interval > 0.015
     t2 = threading.Thread(target=log_positions, args=(stage, positions, recording_started, stopped_moving))
+    t3 = threading.Thread(target=monitor_motion, args=(stage, recording_started, stopped_moving))
+    threads.append(t1)
     threads.append(t2)
+    threads.append(t3)
 
     for t in threads:
         t.start()
@@ -144,7 +173,8 @@ def record_angle_sweep(config, stage, device, log_path):
         t.join()
 
     print("-- Recording complete --")
-    raise NotImplementedError
+
+    return positions, ts_samples
 
 def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias_hpf=None):
     """Manually sets any of the given bias values (skips any left as None)."""
@@ -174,10 +204,7 @@ def main(args):
 
     # Set recording configuration
     config = {}
-    config['scene_name'] = 'scene_90'
-    config['stage_ratio'] = 66
-    config['frev_step'] = 409_600
-    config['delta_t'] = 1_000_000
+    config['scene_name'] = args.name
     config['start_angle'] = 0
     config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
     config['max_record_duration'] = 80.0        # Make sure this makes sense given num_periods
@@ -202,9 +229,9 @@ def main(args):
     if (hpf_max - hpf_min) % hpf_step != 0:
         raise ValueError("HPF bias range must be divisible by hpf_step.")
 
-    diff_range = np.linspace(diff_min, diff_max, np.abs(diff_max - diff_min) // diff_step)
-    fo_range = np.linspace(fo_min, fo_max, np.abs(fo_max - fo_min) // fo_step)
-    hpf_range = np.linspace(hpf_min, hpf_max, np.abs(hpf_max - hpf_min) // hpf_step)
+    diff_range = np.linspace(diff_min, diff_max, np.abs(diff_max - diff_min) // diff_step, dtype=int)
+    fo_range = np.linspace(fo_min, fo_max, np.abs(fo_max - fo_min) // fo_step, dtype=int)
+    hpf_range = np.linspace(hpf_min, hpf_max, np.abs(hpf_max - hpf_min) // hpf_step, dtype=int)
 
     diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
 
@@ -219,20 +246,26 @@ def main(args):
         if any(value is not None for value in manual_biases.values()):
             print(f"-- Setting manual biases: "
                 f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
-            set_biases(device, **manual_biases)
+            set_biases(device, **manual_biases)     # all biases should be integers
         
-        log_path = f"{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}.raw"
+        full_name = f'{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}'
+        log_path = f'{full_name}_events.raw'
         if args.output_dir != "":
             log_path = os.path.join(args.output_dir, log_path)
 
-        # TODO: Call record_angle_sweep
+        positions, ts_samples = record_angle_sweep(config, stage, device, log_path)     # Returns lists of tuples
+        np.save(f'{full_name}_positions.npy', np.array(positions))
+        np.save(f'{full_name}_ts_samples.npy', np.array(ts_samples))
 
-    # --- OUTPUT ---
-
-    # Save positions, ts_samples, start_angle, num_periods, and raw events file
+        # Save csv containing start_angle and num_periods
+        other_data = {
+            'start_angle': config['start_angle'],
+            'num_periods': num_periods
+        }
+        df = pd.DataFrame([other_data])
+        df.to_csv(f'{full_name}_other_data.csv', index=False)
 
     del device
-    raise NotImplementedError
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Reports bias config metrics given an event file.',
