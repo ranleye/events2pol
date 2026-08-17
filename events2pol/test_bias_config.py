@@ -24,6 +24,8 @@ import matplotlib.pyplot as plt
 #       load of convert_positions
 
 # BSC203-specific parameters (for converting stepper positions --> angles)
+MOTOR_STAGE_RATIO=66
+MOTOR_FREV_STEP=409600
 
 # LP angle offset (LP zero angle in stage's frame, determined via calibration)
 
@@ -105,20 +107,57 @@ def log_positions(stage, positions, recording_started, stopped_moving, poll_inte
 
     return
 
-def convert_positions(positions, ts_samples):
+def convert_positions(positions: list, ts_samples: list, consts: dict) -> np.ndarray:
     """
     Converts timestamps and positions as a pre-processing step.
     1. Wall-clock time --> EVS time
     2. Stepper position --> LP angle (in deg)
     """
+
     if len(ts_samples) > 0 and len(positions) > 0:
+        # EVS time
+        position_arr = np.array(positions)      # Should be shape (num_positions, 2)
         offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
+        position_arr[:,0] = (position_arr[:,0] - offset) * 1e-6
+
+        # LP angle (in deg)
+        position_arr[:,1] = (position_arr[:,1] * 360) / (consts['stage_ratio'] * consts['frev_step']) 
+        position_arr[:,1] -= consts['angle_offset']
     else:
         raise ValueError("positions and/or ts_samples is empty. Nothing to convert.")
-    
-    # TODO: Implement the rest of this
 
-    raise NotImplementedError
+    return position_arr
+
+def convert_raw_events(input_raw_path: str, delta_t: int = 1_000_000) -> np.ndarray:
+    """
+    Convert raw events file to numpy array using EventsIterator
+    EVK4 should natively output time-sorted events
+
+    Returns (t, x, y, p) numpy array 
+
+    Note: Types should be recast before writing to .h5 file
+    """
+    mv_iterator = EventsIterator(input_path=input_raw_path, delta_t=delta_t, do_time_shifting=False)
+
+    t_chunks, x_chunks, y_chunks, p_chunks = [], [], [], []
+    for evs in mv_iterator:
+        if len(evs) == 0:
+            continue
+        t_chunks.append(evs['t'].astype(np.int64))
+        x_chunks.append(evs['x'].astype(np.uint16))
+        y_chunks.append(evs['y'].astype(np.uint16))
+        p_chunks.append(evs['p'].astype(np.int8))
+
+    t = np.concatenate(t_chunks)
+    x = np.concatenate(x_chunks)
+    y = np.concatenate(y_chunks)
+    p = np.concatenate(p_chunks)
+
+    events = np.stack([
+       t, x, y, p 
+    ], axis=1)
+
+    return events
 
 def record_angle_sweep(biases, start_angle, end_angle):
     # --- INITIALIZATION ---
@@ -143,13 +182,27 @@ def record_angle_sweep(biases, start_angle, end_angle):
     # Set HDR50 to start angle
     stage.set_angle(real_start)
 
+    consts = {}
+    consts['angle_offset'] = 51.33
+    consts['stage_ratio'] = 66
+    consts['frev_step'] = 409_600
+
+    delta_t = 1_000_000
+    num_bins = 360
+
+    roi = {}
+    roi['x0'] = 300
+    roi['x1'] = 305
+    roi['y0'] = 200
+    roi['y1'] = 205
+
     # Begin motion by sweeping to end angle
     # Begin recording
     # Once end angle is reached, stop recording
     threads = []
     recording_started = threading.Event()
     stopped_moving = threading.Event()
-    positions = []
+    positions = []         # (host_time, position)
 
     ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
 
@@ -182,11 +235,42 @@ def record_angle_sweep(biases, start_angle, end_angle):
     # 1. Wall-clock time --> EVS time
     # 2. Stepper position --> LP angle (in deg)
 
+    positions_arr = convert_positions(positions, ts_samples, consts)
+
+    # Sanity check: Are positions sorted?
+    positions_sorted = np.all(positions_arr[:-1,:] <= positions_arr[1:,:], axis=0)
+    print("positions_sorted:")
+    print(positions_sorted)
+
     # To get the position of an event, use np.interp(event_ts, )
     # Note: I'm not sure if calling np.interp on >50 million events is a good idea. I'll first try
     # estimating the EVS timestamp of the rotation boundary and selecting a large block of N events
     # surrounding that timestamp.
+    num_blocks = (real_end - real_start) // 180
+    step_size = 180 / num_bins
 
+    boundary_angles = np.arange(0, num_blocks * 180 + step_size, step_size)     # End argument is exclusive, but we need the last boundary 
+
+    boundary_times = np.interp(boundary_angles, positions_arr[:,1], positions_arr[:,0])
+
+    # Load events
+    events = convert_raw_events(log_path, delta_t=delta_t)
+
+    # Build long-series DFT as diagnostic
+    roi_mask = events[:,1] >= roi['x0'] and events[:,1] <= roi['x1'] and events[:,2] >= roi['y0'] and events[:,2] <= roi['y1']
+    on_events = events[events[:,3] == 1 and roi_mask]
+    off_events = events[events[:,3] == 0 and roi_mask]
+
+    phase_histograms = []       # List of 1D arrays
+    for i in range(num_blocks):
+
+        # Build phase histograms
+        start = i * num_bins
+        bins = boundary_times[start:start + num_bins + 1].tolist()       # Include rightmost boundary
+    # We also have a second type of boundary: phase bins
+    # Need to account for those as well
+
+    
     # Split the recorded events by position, into 180 deg rotation blocks. Trim the ends.
     # Note: We don't have to determine where the motion started and stopped because we purposefully
     # kept the actual angle range larger than the range of interest.
