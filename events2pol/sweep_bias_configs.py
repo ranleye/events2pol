@@ -29,7 +29,7 @@ MOTOR_FREV_STEP=409600
 
 # LP angle offset (LP zero angle in stage's frame, determined via calibration)
 
-def record_events(device, log_path, recording_started, ts_samples):
+def record_events(device, log_path, recording_started, stopped_moving, ts_samples, max_duration):
     """
     ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
     recording. Used afterwards to correlate wall-clock time (from monitor_motion) to the event
@@ -62,6 +62,7 @@ def record_events(device, log_path, recording_started, ts_samples):
 
             event_frame_gen.set_output_callback(on_cd_frame_cb)
 
+            start_time = time.time()
             recording_started.set()
 
             # Process events
@@ -73,7 +74,7 @@ def record_events(device, log_path, recording_started, ts_samples):
                 if len(evs) > 0:
                     ts_samples.append((time.time(), evs['t'][-1]))
 
-                if window.should_close():
+                if stopped_moving.is_set() or window.should_close() or (time.time() - start_time) > max_duration:
                     # Stop the recording
                     device.get_i_events_stream().stop_log_raw_data()
                     break
@@ -107,36 +108,23 @@ def log_positions(stage, positions, recording_started, stopped_moving, poll_inte
 
     return
 
-def record_angle_sweep(stage, device, output_dir, start_angle, end_angle, consts):
+def record_angle_sweep(config, stage, device, log_path):
     """
     Assumes stepper controller and EVK4 have already been initialized.
     """
     # Set true angle range such that input range is contained inside, preventing effects due to
     # acceleration (Note that this assumes start_angle > 5.0).
-    real_start = start_angle - 5.0
-    real_end = end_angle + 5.0
+    real_start = config['start_angle'] - 5.0
+    real_end = config['end_angle'] + 5.0
 
     # Set HDR50 to start angle
     stage.set_angle(real_start)
 
-    
-
-
-
-
-    # Begin motion by sweeping to end angle
-    # Begin recording
-    # Once end angle is reached, stop recording
     threads = []
+    positions = []         # (host_time, position)
+    ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
     recording_started = threading.Event()
     stopped_moving = threading.Event()
-    positions = []         # (host_time, position)
-
-    ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
-
-    log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
-    if args.output_dir != "":
-        log_path = os.path.join(args.output_dir, log_path)
 
     # --- RECORDING ---
 
@@ -150,7 +138,7 @@ def record_angle_sweep(stage, device, output_dir, start_angle, end_angle, consts
     for t in threads:
         t.start()
 
-    record_events(device, log_path, recording_started, ts_samples)
+    record_events(device, log_path, recording_started, stopped_moving, ts_samples, config['max_record_duration'])
 
     for t in threads:
         t.join()
@@ -181,6 +169,18 @@ def main(args):
 
     # HAL Device on live camera
     device = initiate_device("")
+
+    num_periods = 10
+
+    # Set recording configuration
+    config = {}
+    config['scene_name'] = 'scene_90'
+    config['stage_ratio'] = 66
+    config['frev_step'] = 409_600
+    config['delta_t'] = 1_000_000
+    config['start_angle'] = 0
+    config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
+    config['max_record_duration'] = 80.0        # Make sure this makes sense given num_periods
 
     # Set bias ranges
     diff_max = -15
@@ -220,17 +220,12 @@ def main(args):
             print(f"-- Setting manual biases: "
                 f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
             set_biases(device, **manual_biases)
+        
+        log_path = f"{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}.raw"
+        if args.output_dir != "":
+            log_path = os.path.join(args.output_dir, log_path)
 
-        end_angle = start_angle + (180.0 * num_periods)
-        num_periods = 10
-
-        # Set recording configuration
-        config = {}
-        config['stage_ratio'] = 66
-        config['frev_step'] = 409_600
-        config['delta_t'] = 1_000_000
-        config['start_angle'] = 0
-        config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
+        # TODO: Call record_angle_sweep
 
     # --- OUTPUT ---
 
