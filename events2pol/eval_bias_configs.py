@@ -214,6 +214,9 @@ def record_angle_sweep(biases, start_angle, num_periods):
     delta_t = 1_000_000
     num_bins = 360      # Number of bins in a 180 deg rotation
 
+    # ROIs are defined manually using registered GT FLIR data.
+    high_dolp_rois = []
+    low_dolp_rois = []
     roi = {}
     roi['x0'] = 300
     roi['x1'] = 305
@@ -253,7 +256,7 @@ def record_angle_sweep(biases, start_angle, num_periods):
 
     print("-- Recording complete --")
 
-    # --- PROCESSING ---
+    # --- PRE-PROCESSING --- 
 
     # Process position data
     # 1. Wall-clock time --> EVS time
@@ -266,18 +269,15 @@ def record_angle_sweep(biases, start_angle, num_periods):
     print("positions_sorted (time, angle):")
     print(positions_sorted)
 
-    # To get the position of an event, use np.interp(event_ts, )
-    # Note: I'm not sure if calling np.interp on >50 million events is a good idea. I'll first try
-    # estimating the EVS timestamp of the rotation boundary and selecting a large block of N events
-    # surrounding that timestamp.
     step_size = 180 / num_bins
-
     boundary_angles = np.arange(start_angle, start_angle + (180.0 * num_periods) + step_size, step_size)     # End argument is exclusive, but we need the last boundary 
-
     boundary_times = np.interp(boundary_angles, positions_arr[:,1], positions_arr[:,0])
 
     # Load events
     events = convert_raw_events(log_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
+
+    # --- PROCESSING ---
+    # Everything below should be performed separately for high-DoLP and low-DoLP ROIs.
 
     # Build long-series DFT as diagnostic
 
@@ -327,56 +327,6 @@ def record_angle_sweep(biases, start_angle, num_periods):
 
     del device
     raise NotImplementedError
-
-def monitor_motion(stage, motion_bounds, recording_started, poll_interval=0.015, debounce=2, max_wait_s=30.0):
-    """
-    Polls the stage's live status flags to timestamp (in host wall-clock time) exactly when
-    physical motion starts and stops, independent of set_angle()'s own ~300-700ms polling slop.
-
-    Safe to run concurrently with angle_sweep()'s blocking set_angle() call: bsl_universal's
-    underlying driver refreshes stage.status from its own background thread with no locking
-    around it, and this function only ever reads that dict, never writes to the serial port.
-
-    Note: a more precise (hardware-timestamped) alternative exists if ever needed: the stage
-    driver supports stage.set_trigger(output_mode="in_motion"/"motion_complete", ...) to emit a
-    real TTL signal on motion status, and initiate_device(..., use_external_triggers=[...]) can
-    enable the camera's I_TriggerIn facility to capture that signal as an EventExtTrigger in the
-    exact same hardware clock as the CD events. Not used here since it requires physically wiring
-    the stage's trigger output into the camera's trigger input.
-
-    motion_bounds: dict to be filled with 'start' and 'stop' (host time.time() values). Only read
-    by the caller after this thread has been joined.
-    """
-    recording_started.wait()
-
-    def is_moving():
-        return bool(stage.status['moving_forward'] or stage.status['moving_reverse'])
-
-    # Wait for motion to start
-    t_wait_start = time.time()
-    consecutive = 0
-    while consecutive < debounce:
-        if time.time() - t_wait_start > max_wait_s:
-            print("monitor_motion: timed out waiting for stage to start moving")
-            motion_bounds['start'] = time.time()
-            motion_bounds['stop'] = time.time()
-            return
-        consecutive = consecutive + 1 if is_moving() else 0
-        time.sleep(poll_interval)
-    motion_bounds['start'] = time.time()
-
-    # Wait for motion to stop
-    t_wait_start = time.time()
-    consecutive = 0
-    while consecutive < debounce:
-        if time.time() - t_wait_start > max_wait_s:
-            print("monitor_motion: timed out waiting for stage to stop moving")
-            motion_bounds['stop'] = time.time()
-            return
-        consecutive = consecutive + 1 if not is_moving() else 0
-        time.sleep(poll_interval)
-    motion_bounds['stop'] = time.time()
-    return
 
 def position_based_trim(full_raw_path, trimmed_raw_path, start_position, end_position, delta_t=100000):
     """
@@ -510,97 +460,6 @@ def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias
     for bias_name, value in biases.items():
         if value is not None:
             i_ll_biases.set(bias_name, value)
-
-def main(args):
-    """ Main """
-
-    # Device initialization
-    instruments.init_logger("INFO")
-    stage = instruments.BSC203_HDR50()
-
-    # HAL Device on live camera
-    device = initiate_device("")
-
-    # Set EVS bias parameters: load a .bias file and/or apply manual overrides (overrides are
-    # applied after the file, so they take precedence if both are given)
-    if args.bias_file:
-        print(f"-- Loading biases from {args.bias_file} --")
-        load_bias_file(device, args.bias_file)
-
-    manual_biases = {
-        "bias_diff_off": args.bias_diff_off,
-        "bias_diff_on": args.bias_diff_on,
-        "bias_fo": args.bias_fo,
-        "bias_hpf": args.bias_hpf,
-    }
-    if any(value is not None for value in manual_biases.values()):
-        print(f"-- Setting manual biases: "
-              f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
-        set_biases(device, **manual_biases)
-
-    time.sleep(1)
-    stage.set_angle(51.33)
-    
-    threads = []
-    recording_started = threading.Event()
-    ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
-    motion_bounds = {}    # 'start'/'stop' host_time values, filled in by monitor_motion
-
-    log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
-    if args.output_dir != "":
-        log_path = os.path.join(args.output_dir, log_path)
-
-    # record_events() creates the GUI window (MTWindow/GLFW), which on macOS must run on the
-    # process's actual main thread -- Cocoa/AppKit hard-crashes ("NSUpdateCycleInitialize()
-    # is called off the main thread") if it's touched from any other thread. So it's called
-    # directly below rather than spawned as a background thread. angle_sweep/monitor_motion
-    # don't touch any GUI API, so they can stay as background threads.
-    t1 = threading.Thread(target=angle_sweep, args=(stage, 231.33, recording_started))
-    threads.append(t1)
-    t2 = threading.Thread(target=monitor_motion, args=(stage, motion_bounds, recording_started))
-    threads.append(t2)
-
-    for t in threads:
-        t.start()
-
-    record_events(device, log_path, recording_started, ts_samples)
-
-    for t in threads:
-        t.join()
-
-    print("-- Recording complete --")
-
-    # Correlate monitor_motion's wall-clock motion start/stop times to the event camera's own
-    # (unshifted) timestamp domain, using the (host_time, event_ts) samples gathered during
-    # recording. The offset should be ~constant modulo USB/host jitter, so take the median
-    # across all samples rather than relying on a single nearest-neighbor lookup.
-    trimmed_path = None
-    start_ts = None
-    if 'start' in motion_bounds and 'stop' in motion_bounds and len(ts_samples) > 0:
-        offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
-        start_ts = (motion_bounds['start'] - offset) * 1e6
-        end_ts = (motion_bounds['stop'] - offset) * 1e6
-        print(f"-- Motion detected from t={motion_bounds['start']:.3f}s to t={motion_bounds['stop']:.3f}s "
-              f"(host clock), offset={offset:.3f}s --")
-        print(f"-- Corresponding event timestamps: start_ts={start_ts:.0f}us, end_ts={end_ts:.0f}us --")
-
-        trimmed_path = os.path.splitext(log_path)[0] + "_trimmed.raw"
-        print(f"-- Trimming recording to {trimmed_path} --")
-        n_trimmed_events = trim_raw_recording(log_path, trimmed_path, start_ts, end_ts)
-
-        # Only the trimmed file is meant to be kept -- remove the full recording now that its
-        # events have been carried over. If trimming came up empty (e.g. the motion window
-        # missed the actual recording), keep the full file instead so the capture isn't lost.
-        if n_trimmed_events > 0:
-            os.remove(log_path)
-            print(f"-- Removed full recording {log_path} (trimmed file retained) --")
-        else:
-            print(f"-- Keeping full recording {log_path}: trimmed file has no events --")
-    else:
-        print("-- Could not determine motion window (no samples collected); skipping trim --")
-
-
-    del device
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Reports bias config metrics given an event file.',
