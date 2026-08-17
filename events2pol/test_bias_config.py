@@ -133,7 +133,8 @@ def convert_raw_events(input_raw_path: str, delta_t: int = 1_000_000) -> np.ndar
     Convert raw events file to numpy array using EventsIterator
     EVK4 should natively output time-sorted events
 
-    Returns (t, x, y, p) numpy array 
+    Output:
+        (N, 4) ndarray with columns (t, x, y, p)
 
     Note: Types should be recast before writing to .h5 file
     """
@@ -159,7 +160,30 @@ def convert_raw_events(input_raw_path: str, delta_t: int = 1_000_000) -> np.ndar
 
     return events
 
-def record_angle_sweep(biases, start_angle, end_angle):
+def long_dft_roi(events: np.ndarray, roi: dict):
+    """
+    Computes 1-D DFT of event time series within a specified ROI.
+
+    Input:
+        events: (N, 4) ndarray of (t, x, y, p) events
+        roi:    Dict specifying ROI bounds
+
+    Returns:
+        on_dft: DFT of ON events
+        off_dft: DFT of OFF events
+
+    Notes:
+        1. ROI should be chosen such that pixels receive approx. uniform polarization.
+        2. ROI pixels are spatially collapsed and treated as a single pixel.
+        3. Output is used for diagnostic purposes only.
+    """
+    roi_mask = events[:,1] >= roi['x0'] and events[:,1] <= roi['x1'] and events[:,2] >= roi['y0'] and events[:,2] <= roi['y1']
+    on_events = events[events[:,3] == 1 and roi_mask]
+    off_events = events[events[:,3] == 0 and roi_mask]
+
+    raise NotImplementedError
+
+def record_angle_sweep(biases, start_angle, num_periods):
     # --- INITIALIZATION ---
 
     # Device initialization
@@ -177,7 +201,7 @@ def record_angle_sweep(biases, start_angle, end_angle):
     # Set true angle range such that input range is contained inside, preventing effects due to
     # acceleration (Note that this assumes start_angle > 5.0).
     real_start = start_angle - 5.0
-    real_end = end_angle + 5.0
+    real_end = start_angle + (180.0 * num_periods) + 5.0
 
     # Set HDR50 to start angle
     stage.set_angle(real_start)
@@ -188,7 +212,7 @@ def record_angle_sweep(biases, start_angle, end_angle):
     consts['frev_step'] = 409_600
 
     delta_t = 1_000_000
-    num_bins = 360
+    num_bins = 360      # Number of bins in a 180 deg rotation
 
     roi = {}
     roi['x0'] = 300
@@ -239,30 +263,26 @@ def record_angle_sweep(biases, start_angle, end_angle):
 
     # Sanity check: Are positions sorted?
     positions_sorted = np.all(positions_arr[:-1,:] <= positions_arr[1:,:], axis=0)
-    print("positions_sorted:")
+    print("positions_sorted (time, angle):")
     print(positions_sorted)
 
     # To get the position of an event, use np.interp(event_ts, )
     # Note: I'm not sure if calling np.interp on >50 million events is a good idea. I'll first try
     # estimating the EVS timestamp of the rotation boundary and selecting a large block of N events
     # surrounding that timestamp.
-    num_blocks = (real_end - real_start) // 180
     step_size = 180 / num_bins
 
-    boundary_angles = np.arange(0, num_blocks * 180 + step_size, step_size)     # End argument is exclusive, but we need the last boundary 
+    boundary_angles = np.arange(start_angle, start_angle + (180.0 * num_periods) + step_size, step_size)     # End argument is exclusive, but we need the last boundary 
 
     boundary_times = np.interp(boundary_angles, positions_arr[:,1], positions_arr[:,0])
 
     # Load events
-    events = convert_raw_events(log_path, delta_t=delta_t)
+    events = convert_raw_events(log_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
 
     # Build long-series DFT as diagnostic
-    roi_mask = events[:,1] >= roi['x0'] and events[:,1] <= roi['x1'] and events[:,2] >= roi['y0'] and events[:,2] <= roi['y1']
-    on_events = events[events[:,3] == 1 and roi_mask]
-    off_events = events[events[:,3] == 0 and roi_mask]
 
     phase_histograms = []       # List of 1D arrays
-    for i in range(num_blocks):
+    for i in range(num_periods):
 
         # Build phase histograms
         start = i * num_bins
