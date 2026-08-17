@@ -186,17 +186,6 @@ def long_dft_roi(events: np.ndarray, roi: dict):
 def record_angle_sweep(biases, start_angle, num_periods):
     # --- INITIALIZATION ---
 
-    # Device initialization
-    instruments.init_logger("INFO")
-    stage = instruments.BSC203_HDR50()
-
-    # HAL Device on live camera
-    device = initiate_device("")
-
-    if any(value is not None for value in biases.values()):
-        print(f"-- Setting manual biases: "
-              f"{ {k: v for k, v in biases.items() if v is not None} } --")
-        set_biases(device, **biases)
 
     # Set true angle range such that input range is contained inside, preventing effects due to
     # acceleration (Note that this assumes start_angle > 5.0).
@@ -328,45 +317,6 @@ def record_angle_sweep(biases, start_angle, num_periods):
     del device
     raise NotImplementedError
 
-def position_based_trim(full_raw_path, trimmed_raw_path, start_position, end_position, delta_t=100000):
-    """
-    Returns the number of events written to trimmed_raw_path.
-    """
-    # EventsIterator requires start_ts to be an exact multiple of delta_t in "delta_t" mode;
-    # round down so we don't lose any of the requested window.
-    start_ts = int(start_ts // delta_t) * delta_t
-
-    # do_time_shifting=False: keep the file's raw device-clock timestamps as-is, matching the
-    # absolute timestamps start_ts/end_ts were computed in (see main()'s offset computation).
-    print(f"-- trim_raw_recording: requested window [{start_ts}, {end_ts}] us --")
-
-    mv_iterator = EventsIterator(input_path=full_raw_path, delta_t=delta_t, do_time_shifting=False,
-                                 start_ts=start_ts, max_duration=end_ts - start_ts)
-    height, width = mv_iterator.get_size()
-    writer = RAWEvt2EventFileWriter(width, height, trimmed_raw_path)
-
-    n_events = 0
-    first_ts, last_ts = None, None
-    for evs in mv_iterator:
-        writer.add_cd_events(evs)
-        if len(evs) > 0:
-            n_events += len(evs)
-            if first_ts is None:
-                first_ts = evs['t'][0]
-            last_ts = evs['t'][-1]
-
-    writer.flush()
-    writer.close()
-
-    if n_events == 0:
-        print(f"-- trim_raw_recording: WARNING - no events found in requested window "
-              f"[{start_ts}, {end_ts}] us; '{trimmed_raw_path}' is empty. The full recording may "
-              f"not cover this range (e.g. it may have been stopped before the stage finished moving). --")
-    else:
-        print(f"-- trim_raw_recording: wrote {n_events} events, spanning [{first_ts}, {last_ts}] us --")
-
-    return n_events
-
 def trim_raw_recording(full_raw_path, trimmed_raw_path, start_ts, end_ts, delta_t=100000):
     """
     start_ts, end_ts: trim window in microseconds, in the raw file's own unshifted timestamp
@@ -409,57 +359,6 @@ def trim_raw_recording(full_raw_path, trimmed_raw_path, start_ts, end_ts, delta_
         print(f"-- trim_raw_recording: wrote {n_events} events, spanning [{first_ts}, {last_ts}] us --")
 
     return n_events
-
-def load_bias_file(device, bias_file_path):
-    """
-    Parses a Prophesee .bias file (lines of the form '<value> % <bias_name>', with optional
-    '%'-prefixed header lines) and applies each entry through the device's I_LL_Biases facility.
-
-    This mirrors the format read by HAL's own I_LL_Biases::load_from_file
-    (hal/cpp/src/facilities/i_ll_biases.cpp), which is not exposed through the Python bindings
-    (only set/get/get_all_biases/get_bias_info are bound), hence reimplementing the parsing here.
-    """
-    if not bias_file_path.lower().endswith(".bias"):
-        raise ValueError(f"Expected a '.bias' file, got '{bias_file_path}'")
-
-    i_ll_biases = device.get_i_ll_biases()
-    if i_ll_biases is None:
-        raise RuntimeError("Device does not expose an I_LL_Biases facility")
-
-    with open(bias_file_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("%"):
-                continue  # skip header/comment lines
-
-            value_str, sep, bias_name = line.partition("%")
-            value_str = value_str.strip()
-            bias_name = bias_name.strip()
-            if not sep or not value_str or not bias_name:
-                raise ValueError(f"Malformed line in bias file '{bias_file_path}': '{line}'")
-
-            value = int(value_str, 16) if value_str.lower().startswith("0x") else int(value_str)
-
-            bias_info = i_ll_biases.get_bias_info(bias_name)
-            if not bias_info.is_modifiable():
-                continue
-            i_ll_biases.set(bias_name, value)
-
-def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias_hpf=None):
-    """Manually sets any of the given bias values (skips any left as None)."""
-    i_ll_biases = device.get_i_ll_biases()
-    if i_ll_biases is None:
-        raise RuntimeError("Device does not expose an I_LL_Biases facility")
-
-    biases = {
-        "bias_diff_off": bias_diff_off,
-        "bias_diff_on": bias_diff_on,
-        "bias_fo": bias_fo,
-        "bias_hpf": bias_hpf,
-    }
-    for bias_name, value in biases.items():
-        if value is not None:
-            i_ll_biases.set(bias_name, value)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Reports bias config metrics given an event file.',

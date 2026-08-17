@@ -107,66 +107,22 @@ def log_positions(stage, positions, recording_started, stopped_moving, poll_inte
 
     return
 
-def convert_positions(positions: list, ts_samples: list, consts: dict) -> np.ndarray:
+def record_angle_sweep(stage, device, output_dir, start_angle, end_angle, consts):
     """
-    Converts timestamps and positions as a pre-processing step.
-    1. Wall-clock time --> EVS time
-    2. Stepper position --> LP angle (in deg)
+    Assumes stepper controller and EVK4 have already been initialized.
     """
-
-    if len(ts_samples) > 0 and len(positions) > 0:
-        # EVS time
-        position_arr = np.array(positions)      # Should be shape (num_positions, 2)
-        offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
-        position_arr[:,0] = (position_arr[:,0] - offset) * 1e-6
-
-        # LP angle (in deg)
-        position_arr[:,1] = (position_arr[:,1] * 360) / (consts['stage_ratio'] * consts['frev_step']) 
-        position_arr[:,1] -= consts['angle_offset']
-    else:
-        raise ValueError("positions and/or ts_samples is empty. Nothing to convert.")
-
-    return position_arr
-
-def record_angle_sweep(biases, start_angle, num_periods):
-    # --- INITIALIZATION ---
-
-    # Device initialization
-    instruments.init_logger("INFO")
-    stage = instruments.BSC203_HDR50()
-
-    # HAL Device on live camera
-    device = initiate_device("")
-
-    if any(value is not None for value in biases.values()):
-        print(f"-- Setting manual biases: "
-              f"{ {k: v for k, v in biases.items() if v is not None} } --")
-        set_biases(device, **biases)
-
     # Set true angle range such that input range is contained inside, preventing effects due to
     # acceleration (Note that this assumes start_angle > 5.0).
     real_start = start_angle - 5.0
-    real_end = start_angle + (180.0 * num_periods) + 5.0
+    real_end = end_angle + 5.0
 
     # Set HDR50 to start angle
     stage.set_angle(real_start)
 
-    consts = {}
-    consts['angle_offset'] = 51.33
-    consts['stage_ratio'] = 66
-    consts['frev_step'] = 409_600
+    
 
-    delta_t = 1_000_000
-    num_bins = 360      # Number of bins in a 180 deg rotation
 
-    # ROIs are defined manually using registered GT FLIR data.
-    high_dolp_rois = []
-    low_dolp_rois = []
-    roi = {}
-    roi['x0'] = 300
-    roi['x1'] = 305
-    roi['y0'] = 200
-    roi['y1'] = 205
+
 
     # Begin motion by sweeping to end angle
     # Begin recording
@@ -200,52 +156,7 @@ def record_angle_sweep(biases, start_angle, num_periods):
         t.join()
 
     print("-- Recording complete --")
-
-    # --- OUTPUT ---
-
-    # Save positions, ts_samples, and raw events file
-    
-    del device
     raise NotImplementedError
-
-def position_based_trim(full_raw_path, trimmed_raw_path, start_position, end_position, delta_t=100000):
-    """
-    Returns the number of events written to trimmed_raw_path.
-    """
-    # EventsIterator requires start_ts to be an exact multiple of delta_t in "delta_t" mode;
-    # round down so we don't lose any of the requested window.
-    start_ts = int(start_ts // delta_t) * delta_t
-
-    # do_time_shifting=False: keep the file's raw device-clock timestamps as-is, matching the
-    # absolute timestamps start_ts/end_ts were computed in (see main()'s offset computation).
-    print(f"-- trim_raw_recording: requested window [{start_ts}, {end_ts}] us --")
-
-    mv_iterator = EventsIterator(input_path=full_raw_path, delta_t=delta_t, do_time_shifting=False,
-                                 start_ts=start_ts, max_duration=end_ts - start_ts)
-    height, width = mv_iterator.get_size()
-    writer = RAWEvt2EventFileWriter(width, height, trimmed_raw_path)
-
-    n_events = 0
-    first_ts, last_ts = None, None
-    for evs in mv_iterator:
-        writer.add_cd_events(evs)
-        if len(evs) > 0:
-            n_events += len(evs)
-            if first_ts is None:
-                first_ts = evs['t'][0]
-            last_ts = evs['t'][-1]
-
-    writer.flush()
-    writer.close()
-
-    if n_events == 0:
-        print(f"-- trim_raw_recording: WARNING - no events found in requested window "
-              f"[{start_ts}, {end_ts}] us; '{trimmed_raw_path}' is empty. The full recording may "
-              f"not cover this range (e.g. it may have been stopped before the stage finished moving). --")
-    else:
-        print(f"-- trim_raw_recording: wrote {n_events} events, spanning [{first_ts}, {last_ts}] us --")
-
-    return n_events
 
 def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias_hpf=None):
     """Manually sets any of the given bias values (skips any left as None)."""
@@ -264,6 +175,68 @@ def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias
             i_ll_biases.set(bias_name, value)
 
 def main(args):
+    # Device initialization
+    instruments.init_logger("INFO")
+    stage = instruments.BSC203_HDR50()
+
+    # HAL Device on live camera
+    device = initiate_device("")
+
+    # Set bias ranges
+    diff_max = -15
+    diff_min = -35
+    diff_step = 10
+
+    fo_min = -35
+    fo_max = 35
+    fo_step = 35
+
+    hpf_min = 0
+    hpf_max = 120
+    hpf_step = 60
+
+    if (diff_max - diff_min) % diff_step != 0:
+        raise ValueError("DIFF bias range must be divisible by diff_step.")
+    if (fo_max - fo_min) % fo_step != 0:
+        raise ValueError("FO bias range must be divisible by fo_step.")
+    if (hpf_max - hpf_min) % hpf_step != 0:
+        raise ValueError("HPF bias range must be divisible by hpf_step.")
+
+    diff_range = np.linspace(diff_min, diff_max, np.abs(diff_max - diff_min) // diff_step)
+    fo_range = np.linspace(fo_min, fo_max, np.abs(fo_max - fo_min) // fo_step)
+    hpf_range = np.linspace(hpf_min, hpf_max, np.abs(hpf_max - hpf_min) // hpf_step)
+
+    diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
+
+    for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel(), diff_on_vals.ravel(), fo_vals.ravel(), hpf_vals.ravel()):
+        # Set biases
+        manual_biases = {
+            "bias_diff_off": diff_off,
+            "bias_diff_on": diff_on,
+            "bias_fo": fo,
+            "bias_hpf": hpf,
+        }
+        if any(value is not None for value in manual_biases.values()):
+            print(f"-- Setting manual biases: "
+                f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
+            set_biases(device, **manual_biases)
+
+        end_angle = start_angle + (180.0 * num_periods)
+        num_periods = 10
+
+        # Set recording configuration
+        config = {}
+        config['stage_ratio'] = 66
+        config['frev_step'] = 409_600
+        config['delta_t'] = 1_000_000
+        config['start_angle'] = 0
+        config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
+
+    # --- OUTPUT ---
+
+    # Save positions, ts_samples, start_angle, num_periods, and raw events file
+
+    del device
     raise NotImplementedError
 
 if __name__ == "__main__":
