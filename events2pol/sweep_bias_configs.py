@@ -161,7 +161,7 @@ def record_angle_sweep(config, stage, device, log_path):
     t1 = threading.Thread(target=angle_sweep, args=(stage, real_end, recording_started))
     # If rotation rate varies slowly (i.e. is stable), consider setting poll_interval > 0.015
     t2 = threading.Thread(target=log_positions, args=(stage, positions, recording_started, stopped_moving))
-    t3 = threading.Thread(target=monitor_motion, args=(stage, recording_started, stopped_moving, max_wait_s=max_duration))
+    t3 = threading.Thread(target=monitor_motion, args=(stage, recording_started, stopped_moving), kwargs={'max_wait_s': max_duration})
     threads.append(t1)
     threads.append(t2)
     threads.append(t3)
@@ -202,14 +202,14 @@ def main(args):
     # HAL Device on live camera
     device = initiate_device("")
 
-    num_periods = 1
+    num_periods = 8
 
     # Set recording configuration
     config = {}
     config['scene_name'] = args.name
     config['start_angle'] = 51.15       # Does not have to be exact -- record_angle_sweep pads this range
     config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
-    config['max_record_duration'] = 100.0        # Make sure this makes sense given num_periods
+    config['max_record_duration'] = 120.0        # Make sure this makes sense given num_periods
 
     # Set bias ranges
     diff_max = -15
@@ -237,6 +237,7 @@ def main(args):
 
     diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
 
+    # count = 0
     for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel(), diff_on_vals.ravel(), fo_vals.ravel(), hpf_vals.ravel()):
         # Set biases
         manual_biases = {
@@ -254,10 +255,12 @@ def main(args):
         log_path = f'{full_name}_events.raw'
         positions_path = f'{full_name}_positions.npy'
         ts_samples_path = f'{full_name}_ts_samples.npy'
+        csv_path = f'{full_name}_other_data.csv'
         if args.output_dir != "":
             log_path = os.path.join(args.output_dir, log_path)
             positions_path = os.path.join(args.output_dir, positions_path)
             ts_samples_path = os.path.join(args.output_dir, ts_samples_path)
+            csv_path = os.path.join(args.output_dir, csv_path)
 
         positions, ts_samples = record_angle_sweep(config, stage, device, log_path)     # Returns lists of tuples
         np.save(positions_path, np.array(positions))
@@ -269,9 +272,12 @@ def main(args):
             'num_periods': num_periods
         }
         df = pd.DataFrame([other_data])
-        df.to_csv(f'{full_name}_other_data.csv', index=False)
+        df.to_csv(csv_path, index=False)
         print("Results saved.")
 
+        # count += 1
+        # if count == 1:
+        #     break
     del device
 
 if __name__ == "__main__":
