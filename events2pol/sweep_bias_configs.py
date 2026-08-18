@@ -140,6 +140,8 @@ def record_angle_sweep(config, stage, device, log_path):
     """
     Assumes stepper controller and EVK4 have already been initialized.
     """
+
+    max_duration = config['max_record_duration']
     # Set true angle range such that input range is contained inside, preventing effects due to
     # acceleration (Note that this assumes start_angle > 5.0).
     real_start = config['start_angle'] - 5.0
@@ -159,7 +161,7 @@ def record_angle_sweep(config, stage, device, log_path):
     t1 = threading.Thread(target=angle_sweep, args=(stage, real_end, recording_started))
     # If rotation rate varies slowly (i.e. is stable), consider setting poll_interval > 0.015
     t2 = threading.Thread(target=log_positions, args=(stage, positions, recording_started, stopped_moving))
-    t3 = threading.Thread(target=monitor_motion, args=(stage, recording_started, stopped_moving))
+    t3 = threading.Thread(target=monitor_motion, args=(stage, recording_started, stopped_moving, max_wait_s=max_duration))
     threads.append(t1)
     threads.append(t2)
     threads.append(t3)
@@ -167,7 +169,7 @@ def record_angle_sweep(config, stage, device, log_path):
     for t in threads:
         t.start()
 
-    record_events(device, log_path, recording_started, stopped_moving, ts_samples, config['max_record_duration'])
+    record_events(device, log_path, recording_started, stopped_moving, ts_samples, max_duration)
 
     for t in threads:
         t.join()
@@ -200,12 +202,12 @@ def main(args):
     # HAL Device on live camera
     device = initiate_device("")
 
-    num_periods = 8
+    num_periods = 1
 
     # Set recording configuration
     config = {}
     config['scene_name'] = args.name
-    config['start_angle'] = 51.33
+    config['start_angle'] = 51.15       # Does not have to be exact -- record_angle_sweep pads this range
     config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
     config['max_record_duration'] = 100.0        # Make sure this makes sense given num_periods
 
@@ -235,7 +237,6 @@ def main(args):
 
     diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
 
-    count = 0
     for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel(), diff_on_vals.ravel(), fo_vals.ravel(), hpf_vals.ravel()):
         # Set biases
         manual_biases = {
@@ -271,9 +272,6 @@ def main(args):
         df.to_csv(f'{full_name}_other_data.csv', index=False)
         print("Results saved.")
 
-        count += 1
-        if count == 1:
-            break
     del device
 
 if __name__ == "__main__":
