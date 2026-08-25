@@ -1,3 +1,9 @@
+"""
+Checks event rate and angular velocity of (bias sweep) events file for any red flags.
+
+Notes:
+    - This script should not modify any existing files.
+"""
 from metavision_core.event_io import EventsIterator
 
 import argparse

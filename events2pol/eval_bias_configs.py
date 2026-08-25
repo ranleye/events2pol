@@ -1,6 +1,15 @@
 """
-[Desc. here]
-Note: Ensure that EVS focus is calibrated before running.
+Script for evaluating bias sweep recordings.
+
+Input:
+    - Scene directory containing:
+        - *events.raw file  --> Full, uncut events file
+        - *other_data.csv   --> Start angle (deg) and number of 180 deg periods
+        - *positions.npy    --> Array of raw position data (first col. host time, second col.
+                                position)
+        - *ts_samples.npy   --> Array of event timestamps (first col. host time, second col.
+                                timestamps)
+
 """
 from metavision_core.event_io.raw_reader import initiate_device
 from metavision_core.event_io import EventsIterator
@@ -18,6 +27,7 @@ import os
 import statistics
 import numpy as np
 import matplotlib.pyplot as plt
+import csv
 
 # Open questions:
 # 1. Should I combine positions and ts_samples? Unsure about the implications for computational
@@ -136,8 +146,11 @@ def convert_raw_events(input_raw_path: str, delta_t: int = 1_000_000) -> np.ndar
     Output:
         (N, 4) ndarray with columns (t, x, y, p)
 
-    Note: Types should be recast before writing to .h5 file
+    Notes:
+        - Types should be recast before writing to .h5 file
+        - Timestamps should remain unmodified to match format used in positions array
     """
+
     mv_iterator = EventsIterator(input_path=input_raw_path, delta_t=delta_t, do_time_shifting=False)
 
     t_chunks, x_chunks, y_chunks, p_chunks = [], [], [], []
@@ -183,20 +196,15 @@ def long_dft_roi(events: np.ndarray, roi: dict):
 
     raise NotImplementedError
 
-def record_angle_sweep(biases, start_angle, num_periods):
-    # --- INITIALIZATION ---
+def rotation_split(events, positions_arr, consts, phase_hist=False):
+    """
+    Splits events into  
+    """
 
-
-    # Set true angle range such that input range is contained inside, preventing effects due to
-    # acceleration (Note that this assumes start_angle > 5.0).
-    real_start = start_angle - 5.0
-    real_end = start_angle + (180.0 * num_periods) + 5.0
-
-    # Set HDR50 to start angle
-    stage.set_angle(real_start)
+def main(args):
 
     consts = {}
-    consts['angle_offset'] = 51.33
+    consts['angle_offset'] = 51.15
     consts['stage_ratio'] = 66
     consts['frev_step'] = 409_600
 
@@ -212,38 +220,42 @@ def record_angle_sweep(biases, start_angle, num_periods):
     roi['y0'] = 200
     roi['y1'] = 205
 
-    # Begin motion by sweeping to end angle
-    # Begin recording
-    # Once end angle is reached, stop recording
-    threads = []
-    recording_started = threading.Event()
-    stopped_moving = threading.Event()
-    positions = []         # (host_time, position)
+    # Load input files
+    os.makedirs(args.output_dir, exist_ok=True)
 
-    ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
+    events_path = None
+    positions_path = None
+    other_data_path = None
+    ts_samples_path = None
 
-    log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
-    if args.output_dir != "":
-        log_path = os.path.join(args.output_dir, log_path)
+    # Load scene files
+    for file in os.listdir(args.input):
+        if file.endswith('events.raw'):
+            events_path = os.path.join(args.input, file)
+        if file.endswith('positions.npy'):
+            positions_path = os.path.join(args.input, file)
+        if file.endswith('other_data.csv'):
+            other_data_path = os.path.join(args.input, file)
+        if file.endswith('ts_samples.npy'):
+            ts_samples_path = os.path.join(args.input, file)
 
-    # --- RECORDING ---
+    if any(v is None for v in (events_path, positions_path, other_data_path, ts_samples_path)):
+        raise ValueError("Files in input directory do not follow expected naming convention.")
 
-    t1 = threading.Thread(target=angle_sweep, args=(stage, real_end, recording_started, stopped_moving))
-    threads.append(t1)
+    positions = np.load(positions_path)
+    ts_samples = np.load(ts_samples_path)
 
-    # If rotation rate varies slowly (i.e. is stable), consider setting poll_interval > 0.015
-    t2 = threading.Thread(target=log_positions, args=(stage, positions, recording_started, stopped_moving))
-    threads.append(t2)
+    start_angle = None
+    num_periods = None
 
-    for t in threads:
-        t.start()
+    with open(other_data_path, mode='r', encoding='utf-8') as file:
+        csv_reader = csv.DictReader(file)
+        for row in csv_reader:
+            start_angle = row['start_angle']
+            num_periods = row['num_periods']
 
-    record_events(device, log_path, recording_started, ts_samples)
-
-    for t in threads:
-        t.join()
-
-    print("-- Recording complete --")
+    # Load events
+    events = convert_raw_events(events_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
 
     # --- PRE-PROCESSING --- 
 
@@ -258,24 +270,36 @@ def record_angle_sweep(biases, start_angle, num_periods):
     print("positions_sorted (time, angle):")
     print(positions_sorted)
 
+    # Generate phase histograms
+
     step_size = 180 / num_bins
     boundary_angles = np.arange(start_angle, start_angle + (180.0 * num_periods) + step_size, step_size)     # End argument is exclusive, but we need the last boundary 
     boundary_times = np.interp(boundary_angles, positions_arr[:,1], positions_arr[:,0])
 
-    # Load events
-    events = convert_raw_events(log_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
-
     # --- PROCESSING ---
+    # Metrics to report:
+    #   - Signal rate balance (use k=1 fundamentals from ON / OFF phase histograms)
+    #   - 
     # Everything below should be performed separately for high-DoLP and low-DoLP ROIs.
 
     # Build long-series DFT as diagnostic
 
-    phase_histograms = []       # List of 1D arrays
+    phase_histograms = np.zeros((num_periods, 2, num_bins))
     for i in range(num_periods):
 
         # Build phase histograms
         start = i * num_bins
-        bins = boundary_times[start:start + num_bins + 1].tolist()       # Include rightmost boundary
+        bin_bounds = boundary_times[start:start + num_bins + 1]       # Include rightmost boundary
+        for j in range(num_bins):
+            # Count number of ON / OFF events in each time bin
+            inside_bin = events[:,0] >= bin_bounds[j] and events[:,0] < bin_bounds[j+1]
+            on_event_mask = events[:,3] == 1
+            off_event_mask = events[:,3] == -1
+            on_events = events[inside_bin and on_event_mask, :]
+            off_events = events[inside_bin and off_event_mask, :] 
+
+        
+
     # We also have a second type of boundary: phase bins
     # Need to account for those as well
 
@@ -284,97 +308,18 @@ def record_angle_sweep(biases, start_angle, num_periods):
     # Note: We don't have to determine where the motion started and stopped because we purposefully
     # kept the actual angle range larger than the range of interest.
 
-    # Correlate monitor_motion's wall-clock motion start/stop times to the event camera's own
-    # (unshifted) timestamp domain, using the (host_time, event_ts) samples gathered during
-    # recording. The offset should be ~constant modulo USB/host jitter, so take the median
-    # across all samples rather than relying on a single nearest-neighbor lookup.
-    trimmed_path = None
-    start_ts = None
-    if len(ts_samples) > 0:
-        offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
-        start_ts = (motion_bounds['start'] - offset) * 1e6
-        end_ts = (motion_bounds['stop'] - offset) * 1e6
-        print(f"-- Motion detected from t={motion_bounds['start']:.3f}s to t={motion_bounds['stop']:.3f}s "
-              f"(host clock), offset={offset:.3f}s --")
-        print(f"-- Corresponding event timestamps: start_ts={start_ts:.0f}us, end_ts={end_ts:.0f}us --")
-
-        trimmed_path = os.path.splitext(log_path)[0] + "_trimmed.raw"
-        print(f"-- Trimming recording to {trimmed_path} --")
-        n_trimmed_events = trim_raw_recording(log_path, trimmed_path, start_ts, end_ts)
-
-        # Only the trimmed file is meant to be kept -- remove the full recording now that its
-        # events have been carried over. If trimming came up empty (e.g. the motion window
-        # missed the actual recording), keep the full file instead so the capture isn't lost.
-        if n_trimmed_events > 0:
-            os.remove(log_path)
-            print(f"-- Removed full recording {log_path} (trimmed file retained) --")
-        else:
-            print(f"-- Keeping full recording {log_path}: trimmed file has no events --")
-    else:
-        print("-- Could not determine motion window (no samples collected); skipping trim --")
-
-
-    del device
     raise NotImplementedError
-
-def trim_raw_recording(full_raw_path, trimmed_raw_path, start_ts, end_ts, delta_t=100000):
-    """
-    start_ts, end_ts: trim window in microseconds, in the raw file's own unshifted timestamp
-    domain (i.e. the same absolute device-clock microseconds seen live during recording, not
-    rebased to the file's first event).
-
-    Returns the number of events written to trimmed_raw_path.
-    """
-    # EventsIterator requires start_ts to be an exact multiple of delta_t in "delta_t" mode;
-    # round down so we don't lose any of the requested window.
-    start_ts = int(start_ts // delta_t) * delta_t
-
-    # do_time_shifting=False: keep the file's raw device-clock timestamps as-is, matching the
-    # absolute timestamps start_ts/end_ts were computed in (see main()'s offset computation).
-    print(f"-- trim_raw_recording: requested window [{start_ts}, {end_ts}] us --")
-
-    mv_iterator = EventsIterator(input_path=full_raw_path, delta_t=delta_t, do_time_shifting=False,
-                                 start_ts=start_ts, max_duration=end_ts - start_ts)
-    height, width = mv_iterator.get_size()
-    writer = RAWEvt2EventFileWriter(width, height, trimmed_raw_path)
-
-    n_events = 0
-    first_ts, last_ts = None, None
-    for evs in mv_iterator:
-        writer.add_cd_events(evs)
-        if len(evs) > 0:
-            n_events += len(evs)
-            if first_ts is None:
-                first_ts = evs['t'][0]
-            last_ts = evs['t'][-1]
-
-    writer.flush()
-    writer.close()
-
-    if n_events == 0:
-        print(f"-- trim_raw_recording: WARNING - no events found in requested window "
-              f"[{start_ts}, {end_ts}] us; '{trimmed_raw_path}' is empty. The full recording may "
-              f"not cover this range (e.g. it may have been stopped before the stage finished moving). --")
-    else:
-        print(f"-- trim_raw_recording: wrote {n_events} events, spanning [{first_ts}, {last_ts}] us --")
-
-    return n_events
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Reports bias config metrics given an event file.',
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
-        '-o', '--output-dir', default="", help="Directory where to create RAW file with recorded event data")
+        '-i', '--input', required=True,
+                        help="Scene-specific input directory. Should include one .raw, one .csv," \
+                        "and two .npy files.")
     parser.add_argument(
-        '-n', '--name', default="", help="Scene name")
-    parser.add_argument(
-        '--bias-file', default="", help="Path to a .bias file to load onto the camera before recording")
-    parser.add_argument(
-        '--bias-diff-off', type=int, default=None, help="Manually set bias_diff_off (applied after --bias-file, if both given)")
-    parser.add_argument(
-        '--bias-diff-on', type=int, default=None, help="Manually set bias_diff_on (applied after --bias-file, if both given)")
-    parser.add_argument(
-        '--bias-fo', type=int, default=None, help="Manually set bias_fo (applied after --bias-file, if both given)")
-    parser.add_argument(
-        '--bias-hpf', type=int, default=None, help="Manually set bias_hpf (applied after --bias-file, if both given)")
+        '-o', '--output_dir', required=True,
+                        help="Output directory for results.")
+
     args = parser.parse_args()
+    main(args)
