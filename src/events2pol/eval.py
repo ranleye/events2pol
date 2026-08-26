@@ -35,10 +35,10 @@ from tqdm import tqdm
 
 EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
 sys.path.insert(0, EVENTS2POL_DIR)
-from train_polarization_new import PolarizationEventDataset  # noqa: E402
+from events2pol.train_polarization_new import PolarizationEventDataset  # noqa: E402
 
 # Configure these if necessary
-from model.model import UNet_v1 as model_arch  # noqa: E402
+from events2pol_unet.model.model import UNet_v1 as model_arch  # noqa: E402
 CHECKPOINT_NAME = 'UNet_v1_epoch_55'
 
 def load_model(args, device):
