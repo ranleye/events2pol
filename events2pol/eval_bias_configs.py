@@ -286,7 +286,6 @@ def main(args):
 
     phase_histograms = np.zeros((num_periods, 2, num_bins))
     for i in range(num_periods):
-
         # Build phase histograms
         start = i * num_bins
         bin_bounds = boundary_times[start:start + num_bins + 1]       # Include rightmost boundary
@@ -295,8 +294,10 @@ def main(args):
             inside_bin = events[:,0] >= bin_bounds[j] and events[:,0] < bin_bounds[j+1]
             on_event_mask = events[:,3] == 1
             off_event_mask = events[:,3] == -1
-            on_events = events[inside_bin and on_event_mask, :]
-            off_events = events[inside_bin and off_event_mask, :] 
+            phase_histograms[i,0,j] = events[inside_bin and on_event_mask, :].shape[0]
+            phase_histograms[i,1,j] = events[inside_bin and off_event_mask, :].shape[0]
+
+        # Construct log intensity
 
         
 
