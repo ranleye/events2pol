@@ -1,18 +1,8 @@
-import sys
-import os
-
-# events2pol dir
-target_dir = os.path.dirname(os.getcwd())
-sys.path.insert(0, target_dir)
-
 import argparse
 from pathlib import Path
-from typing import cast
 
 import matplotlib.pyplot as plt
 from scipy.ndimage import median_filter
-from scipy.optimize import minimize
-from skimage.transform import resize as sk_resize
 
 from events2pol.register import read_v2e_hdf5, compute_event_heatmap
 

@@ -24,7 +24,6 @@ Usage:
 import argparse
 import csv
 import os
-import sys
 
 import numpy as np
 import torch
@@ -33,12 +32,10 @@ import matplotlib.cm as cm
 from skimage.metrics import structural_similarity as ssim
 from tqdm import tqdm
 
-EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
-sys.path.insert(0, EVENTS2POL_DIR)
-from events2pol.train_polarization_new import PolarizationEventDataset  # noqa: E402
+from events2pol.train_polarization_new import PolarizationEventDataset
+from events2pol.events2pol_unet.model.model import UNet_v1 as model_arch
 
-# Configure these if necessary
-from events2pol_unet.model.model import UNet_v1 as model_arch  # noqa: E402
+# Configure this if necessary
 CHECKPOINT_NAME = 'UNet_v1_epoch_55'
 
 def load_model(args, device):

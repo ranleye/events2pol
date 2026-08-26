@@ -2,7 +2,6 @@ import argparse
 import glob
 import os
 import re
-import sys
 
 import h5py
 import numpy as np
@@ -14,14 +13,8 @@ from tqdm import tqdm
 from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 
-# ---------------------------------------------------------------------------
-# Events2Pol path setup
-# ---------------------------------------------------------------------------
-EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
-sys.path.insert(0, EVENTS2POL_DIR)
-
-from model.model import UNet_v2 as model_arch
-from events_contrast_maximization.utils.event_utils import events_to_voxel_torch  # noqa: E402
+from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
+from events2pol.events2pol_unet.events_contrast_maximization.utils.event_utils import events_to_voxel_torch
 
 def plot_grad_flow(named_parameters, count, epoch):
     ave_grads = []

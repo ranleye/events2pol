@@ -37,14 +37,11 @@ import csv
 import glob
 import os
 import re
-import sys
 
 import numpy as np
 import matplotlib.pyplot as plt
 
-EVENTS2POL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, EVENTS2POL_DIR)
-from events2pol.register import TARGET_HW, read_v2e_hdf5  # noqa: E402
+from events2pol.register import TARGET_HW, read_v2e_hdf5
 
 
 def _natural_sort_key(path):

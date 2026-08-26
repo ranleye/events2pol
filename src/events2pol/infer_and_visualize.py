@@ -17,18 +17,13 @@ Output:
 """
 
 import argparse
-import os
-import sys
 
 import numpy as np
 import torch
 
 from events2pol.register import TARGET_HW, read_v2e_hdf5, save_visualization
-
-EVENTS2POL_DIR = os.path.join(os.path.dirname(__file__), 'events-to-pol-u-net')
-sys.path.insert(0, EVENTS2POL_DIR)
-from events2pol_unet.model.model import UNet_v1 as model_arch  # noqa: E402
-from events2pol_unet.events_contrast_maximization.utils.event_utils import events_to_voxel_torch  # noqa: E402
+from events2pol.events2pol_unet.model.model import UNet_v1 as model_arch
+from events2pol.events2pol_unet.events_contrast_maximization.utils.event_utils import events_to_voxel_torch
 
 
 def load_model(args, device):
