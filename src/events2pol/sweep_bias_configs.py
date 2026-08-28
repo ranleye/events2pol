@@ -1,6 +1,11 @@
 """
-[Desc. here]
-Note: Ensure that EVS focus is calibrated before running.
+Script for recording events while sweeping across a grid of bias configurations.
+
+For each bias configuration, events are recorded over a set number of 180 degree periods.
+
+Besides events, raw position data and sample event timestamps are recorded for downstream
+processing.
+
 """
 from metavision_core.event_io.raw_reader import initiate_device
 from metavision_core.event_io import EventsIterator
