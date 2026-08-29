@@ -39,89 +39,13 @@ MOTOR_FREV_STEP=409600
 
 # LP angle offset (LP zero angle in stage's frame, determined via calibration)
 
-def record_events(device, log_path, recording_started, ts_samples):
-    """
-    ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
-    recording. Used afterwards to correlate wall-clock time (from monitor_motion) to the event
-    camera's own timestamp domain. Only read by the caller after this thread has been joined.
-    """
-    try:
-        if device.get_i_events_stream():
-            print(f'Recording to {log_path}')
-            device.get_i_events_stream().log_raw_data(log_path)
-
-        # Events iterator on Device
-        mv_iterator = EventsIterator.from_device(device=device)
-        height, width = mv_iterator.get_size()  # Camera Geometry
-
-        # Window - Graphical User Interface
-        with MTWindow(title="Metavision Events Viewer", width=width, height=height,
-                    mode=BaseWindow.RenderMode.BGR) as window:
-            def keyboard_cb(key, scancode, action, mods):
-                if key == UIKeyEvent.KEY_ESCAPE or key == UIKeyEvent.KEY_Q:
-                    window.set_close_flag()
-
-            window.set_keyboard_callback(keyboard_cb)
-
-            # Event Frame Generator
-            event_frame_gen = PeriodicFrameGenerationAlgorithm(sensor_width=width, sensor_height=height, fps=25,
-                                                            palette=ColorPalette.Dark)
-
-            def on_cd_frame_cb(ts, cd_frame):
-                window.show_async(cd_frame)
-
-            event_frame_gen.set_output_callback(on_cd_frame_cb)
-
-            recording_started.set()
-
-            # Process events
-            for evs in mv_iterator:
-                # Dispatch system events to the window
-                EventLoop.poll_and_dispatch()
-                event_frame_gen.process_events(evs)
-
-                if len(evs) > 0:
-                    ts_samples.append((time.time(), evs['t'][-1]))
-
-                if window.should_close():
-                    # Stop the recording
-                    device.get_i_events_stream().stop_log_raw_data()
-                    break
-    finally:
-        # Regardless of whether exception occurred, set event so that angle_sweep resumes
-        recording_started.set()
-
-def angle_sweep(stage, dest_angle, recording_started, stopped_moving):
-    """
-    Assumes stage has already been homed and is positioned at correct starting angle.
-
-    Input:
-        dest_angle - Destination angle (in deg)
-    """
-    # Begin moving after recording started
-    recording_started.wait()
-    stage.set_angle(dest_angle)
-    stopped_moving.set()
-    return
-
-def log_positions(stage, positions, recording_started, stopped_moving, poll_interval=0.015):
-    # Logs (host_time, position) series over the course of a recording
-
-    recording_started.wait()
-
-    while not stopped_moving.is_set():
-        positions.append((time.time(), stage.status['position']))
-        time.sleep(poll_interval)
-
-    print(f"Logged {len(positions)} positions total.")
-
-    return
-
 def convert_positions(positions: list, ts_samples: list, consts: dict) -> np.ndarray:
     """
     Converts timestamps and positions as a pre-processing step.
-    1. Wall-clock time --> EVS time
+    1. Host time --> EVS time
     2. Stepper position --> LP angle (in deg)
+
+    In addition, duplicate positions are removed.
     """
 
     if len(ts_samples) > 0 and len(positions) > 0:
@@ -133,6 +57,13 @@ def convert_positions(positions: list, ts_samples: list, consts: dict) -> np.nda
         # LP angle (in deg)
         position_arr[:,1] = (position_arr[:,1] * 360) / (consts['stage_ratio'] * consts['frev_step']) 
         position_arr[:,1] -= consts['angle_offset']
+        # Unwrap in case the logged angle wraps
+        position_arr[:,1] = np.unwrap(position_arr[:,1], period=360)
+        # Remove duplicate positions
+        _, unique_indices = np.unique(position_arr[:,1], return_index=True)
+        # Assuming time column was sorted, this ensures that time column of new filtered array is
+        #   sorted also
+        position_arr = position_arr[np.sort(unique_indices)]
     else:
         raise ValueError("positions and/or ts_samples is empty. Nothing to convert.")
 
@@ -223,15 +154,18 @@ def main(args):
     # Load input files
     os.makedirs(args.output_dir, exist_ok=True)
 
-    events_path = None
+    rotation_path = None
+    static_path = None
     positions_path = None
     other_data_path = None
     ts_samples_path = None
 
     # Load scene files
     for file in os.listdir(args.input):
-        if file.endswith('events.raw'):
-            events_path = os.path.join(args.input, file)
+        if file.endswith('rotation.raw'):
+            rotation_path = os.path.join(args.input, file)
+        if file.endswith('static.raw'):
+            static_path = os.path.join(args.input, file)
         if file.endswith('positions.npy'):
             positions_path = os.path.join(args.input, file)
         if file.endswith('other_data.csv'):
@@ -239,7 +173,7 @@ def main(args):
         if file.endswith('ts_samples.npy'):
             ts_samples_path = os.path.join(args.input, file)
 
-    if any(v is None for v in (events_path, positions_path, other_data_path, ts_samples_path)):
+    if any(v is None for v in (rotation_path, static_path, positions_path, other_data_path, ts_samples_path)):
         raise ValueError("Files in input directory do not follow expected naming convention.")
 
     positions = np.load(positions_path)
@@ -255,18 +189,18 @@ def main(args):
             num_periods = row['num_periods']
 
     # Load events
-    events = convert_raw_events(events_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
+    events = convert_raw_events(rotation_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
 
     # --- PRE-PROCESSING --- 
 
     # Process position data
-    # 1. Wall-clock time --> EVS time
+    # 1. Host time --> EVS time
     # 2. Stepper position --> LP angle (in deg)
 
     positions_arr = convert_positions(positions, ts_samples, consts)
 
-    # Sanity check: Are positions sorted?
-    positions_sorted = np.all(positions_arr[:-1,:] <= positions_arr[1:,:], axis=0)
+    # Sanity check: Are positions strictly increasing?
+    positions_sorted = np.all(np.diff(positions_arr) > 0)
     print("positions_sorted (time, angle):")
     print(positions_sorted)
 
