@@ -20,7 +20,7 @@ import os
 import numpy as np
 import pandas as pd
 
-def record_events(device, log_path, recording_started, stopped_moving, ts_samples, max_duration):
+def record_events(device, log_path, max_duration, ts_samples=None, recording_started=None, stopped_moving=None):
     """
     ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
     recording. Used afterwards to correlate wall-clock time (from monitor_motion) to the event
@@ -54,7 +54,9 @@ def record_events(device, log_path, recording_started, stopped_moving, ts_sample
             event_frame_gen.set_output_callback(on_cd_frame_cb)
 
             start_time = time.time()
-            recording_started.set()
+
+            if recording_started is not None:
+                recording_started.set()
 
             # Process events
             for evs in mv_iterator:
@@ -62,11 +64,13 @@ def record_events(device, log_path, recording_started, stopped_moving, ts_sample
                 EventLoop.poll_and_dispatch()
                 event_frame_gen.process_events(evs)
 
-                if len(evs) > 0:
+                if ts_samples is not None and len(evs) > 0:
                     ts_samples.append((time.time(), evs['t'][-1]))
 
                 reached_timeout = (time.time() - start_time) > max_duration
-                if stopped_moving.is_set() or window.should_close() or reached_timeout:
+                if (stopped_moving is not None and stopped_moving.is_set()) or window.should_close() or reached_timeout:
+                    if stopped_moving is not None:
+                        stopped_moving.set()
                     if reached_timeout:
                         print("Recording time reached max_duration --- Stopping recording.")
                     # Stop the recording
@@ -74,7 +78,10 @@ def record_events(device, log_path, recording_started, stopped_moving, ts_sample
                     break
     finally:
         # Regardless of whether exception occurred, set event so that angle_sweep resumes
-        recording_started.set()
+        if recording_started is not None:
+            recording_started.set()
+        if stopped_moving is not None:
+            stopped_moving.set()
 
 def angle_sweep(stage, dest_angle, recording_started):
     """
@@ -174,12 +181,10 @@ def record_angle_sweep(config, stage, device, log_path):
     for t in threads:
         t.start()
 
-    record_events(device, log_path, recording_started, stopped_moving, ts_samples, max_duration)
+    record_events(device, log_path, max_duration, ts_samples, recording_started, stopped_moving)
 
     for t in threads:
         t.join()
-
-    print("-- Recording complete --")
 
     return positions, ts_samples
 
@@ -207,7 +212,7 @@ def main(args):
     # HAL Device on live camera
     device = initiate_device("")
 
-    num_periods = 8
+    num_periods = 6
 
     # Set recording configuration
     config = {}
@@ -236,14 +241,19 @@ def main(args):
     if (hpf_max - hpf_min) % hpf_step != 0:
         raise ValueError("HPF bias range must be divisible by hpf_step.")
 
-    diff_range = np.linspace(diff_min, diff_max, np.abs(diff_max - diff_min) // diff_step, dtype=int)
-    fo_range = np.linspace(fo_min, fo_max, np.abs(fo_max - fo_min) // fo_step, dtype=int)
-    hpf_range = np.linspace(hpf_min, hpf_max, np.abs(hpf_max - hpf_min) // hpf_step, dtype=int)
+    diff_range = np.arange(diff_min, diff_max + diff_step, diff_step)
+    fo_range = np.arange(fo_min, fo_max + fo_step, fo_step)
+    hpf_range = np.arange(hpf_min, hpf_max + hpf_step, hpf_step)
+
+    # diff_range = np.linspace(diff_min, diff_max, np.abs(diff_max - diff_min) // diff_step, dtype=int)
+    # fo_range = np.linspace(fo_min, fo_max, np.abs(fo_max - fo_min) // fo_step, dtype=int)
+    # hpf_range = np.linspace(hpf_min, hpf_max, np.abs(hpf_max - hpf_min) // hpf_step, dtype=int)
 
     diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
 
     # count = 0
-    for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel(), diff_on_vals.ravel(), fo_vals.ravel(), hpf_vals.ravel()):
+    for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel().tolist(), diff_on_vals.ravel().tolist(),
+                                          fo_vals.ravel().tolist(), hpf_vals.ravel().tolist()):
         # Set biases
         manual_biases = {
             "bias_diff_off": diff_off,
@@ -251,23 +261,32 @@ def main(args):
             "bias_fo": fo,
             "bias_hpf": hpf,
         }
-        if any(value is not None for value in manual_biases.values()):
-            print(f"-- Setting manual biases: "
-                f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
-            set_biases(device, **manual_biases)     # all biases should be integers
+
+        print(f"-- Setting manual biases: "
+            f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
+        set_biases(device, **manual_biases)     # all biases should be integers
         
-        full_name = f'{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}'
-        log_path = f'{full_name}_events.raw'
+        full_name = f"{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}"
+        rotation_path = f'{full_name}_rotation.raw'
+        static_path = f'{full_name}_static.raw'
         positions_path = f'{full_name}_positions.npy'
         ts_samples_path = f'{full_name}_ts_samples.npy'
         csv_path = f'{full_name}_other_data.csv'
         if args.output_dir != "":
-            log_path = os.path.join(args.output_dir, log_path)
+            rotation_path = os.path.join(args.output_dir, rotation_path)
+            static_path = os.path.join(args.output_dir, static_path)
             positions_path = os.path.join(args.output_dir, positions_path)
             ts_samples_path = os.path.join(args.output_dir, ts_samples_path)
             csv_path = os.path.join(args.output_dir, csv_path)
 
-        positions, ts_samples = record_angle_sweep(config, stage, device, log_path)     # Returns lists of tuples
+        # Record while rotating
+        print(f"Recording for {num_periods} periods.")
+        positions, ts_samples = record_angle_sweep(config, stage, device, rotation_path)     # Returns lists of tuples
+        print("Rotation recording complete. Recording noise reference.")
+        # Record with no rotation (noise reference, 5 sec)
+        record_events(device, static_path, 5.0)
+        print("Noise reference recording complete. Saving additional data.")
+
         np.save(positions_path, np.array(positions))
         np.save(ts_samples_path, np.array(ts_samples))
 
@@ -280,13 +299,10 @@ def main(args):
         df.to_csv(csv_path, index=False)
         print("Results saved.")
 
-        # count += 1
-        # if count == 1:
-        #     break
     del device
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='Reports bias config metrics given an event file.',
+    parser = argparse.ArgumentParser(description="Script for automatic recording of bias configuration sweep",
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
         '-o', '--output-dir', default="", help="Directory where to create RAW file with recorded event data")

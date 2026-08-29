@@ -27,7 +27,7 @@ MOTOR_FREV_STEP = 409600
 # eval_bias_configs.log_positions's poll_interval default). Used to translate the smoothing
 # window below from a fixed number of samples into a fixed span of time.
 NOMINAL_POLL_INTERVAL = 0.015  # seconds
-SMOOTHING_WINDOW_SAMPLES = 80   # tuned assuming ~NOMINAL_POLL_INTERVAL spacing
+SMOOTHING_WINDOW_SAMPLES = 10   # tuned assuming ~NOMINAL_POLL_INTERVAL spacing
 
 def pos_to_vel(times, positions):
     """
@@ -86,13 +86,26 @@ def main(args):
     if len(event_rates) > 1:
         event_rates = event_rates[:-1]
 
+    if np.max(event_rates) >= 1e8:
+        print(f"Event rate reached {np.max(event_rates):e} -- Data may not be usable.")
+
     positions = np.load(positions_path)
-    position_times = positions[:,0] - positions[0,0]
 
     # Raw logged position is in stepper counts, not angle -- convert to LP angle in degrees.
-    angles_deg = (positions[:,1] * 360) / (MOTOR_STAGE_RATIO * MOTOR_FREV_STEP)
+    positions[:,1] = (positions[:,1] * 360) / (MOTOR_STAGE_RATIO * MOTOR_FREV_STEP)
     # Unwrap in case the logged angle wraps (e.g. modulo 360); a no-op otherwise.
-    angles_deg = np.unwrap(angles_deg, period=360)
+    positions[:,1] = np.unwrap(positions[:,1], period=360)
+
+    # Remove duplicate values
+    print(f"Shape before: {positions.shape}")
+
+    _, unique_indices = np.unique(positions[:,1], return_index=True)
+    # Assuming time column was sorted, this ensures that time column of new filtered array is
+    #   sorted also
+    positions = positions[np.sort(unique_indices)]
+    print(f"Shape after: {positions.shape}")
+
+    position_times = positions[:,0] - positions[0,0]
 
     # SMOOTHING_WINDOW_SAMPLES * NOMINAL_POLL_INTERVAL represents the target Gaussian spread in
     #   time.
@@ -101,18 +114,30 @@ def main(args):
     # Expect median_dt to be around 25-30 ms.
     median_dt = np.median(np.diff(position_times))
     sigma_samples = SMOOTHING_WINDOW_SAMPLES * NOMINAL_POLL_INTERVAL / median_dt
-    smoothed_positions = gaussian_filter1d(angles_deg, sigma_samples)
+    smoothed_positions = gaussian_filter1d(positions[:,1], sigma_samples)
 
     velocities = pos_to_vel(position_times, smoothed_positions)
+    # velocities = pos_to_vel(position_times, positions[:,1])
 
-    # Plot event rate
-    ev_times = np.arange(0.5, len(event_rates))
+    # # Plot event rate
+    # ev_times = np.arange(0.5, len(event_rates))
+    # fig, ax = plt.subplots()
+    # ax.plot(ev_times, event_rates)
+    # ax.set_title("Event Rate")
+    # ax.set_xlabel("Time (s)")
+    # ax.set_ylabel("Event Rate (events / s)")
+    # plt.savefig(os.path.join(args.output_dir, 'event_rate.png'), dpi=300, bbox_inches='tight')
+    # plt.show()
+
+    # Plot angular position (raw vs. smoothed)
     fig, ax = plt.subplots()
-    ax.plot(ev_times, event_rates)
-    ax.set_title("Event Rate")
+    ax.plot(position_times, positions[:,1], label="Unsmoothed")
+    ax.plot(position_times, smoothed_positions, label="Smoothed")
+    ax.set_title("Angular Position")
     ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Event Rate (events / s)")
-    plt.savefig(os.path.join(args.output_dir, 'event_rate.png'), dpi=300, bbox_inches='tight')
+    ax.set_ylabel("Position (deg)")
+    plt.legend()
+    plt.savefig(os.path.join(args.output_dir, 'ang_pos.png'), dpi=300, bbox_inches='tight')
     plt.show()
 
     # Plot rotation velocity
