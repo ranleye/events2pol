@@ -127,10 +127,49 @@ def long_dft_roi(events: np.ndarray, roi: dict):
 
     raise NotImplementedError
 
-def rotation_split(events, positions_arr, consts, phase_hist=False):
+def average_event_rates(events):
     """
-    Splits events into  
+    Given an event array of arbitrary spatial resolution, return the separate ON and OFF event
+    rates. Note that these quantities are not spatially averaged.
     """
+    # Number of events divided by time window
+    time_range = (events[-1,1] - events[0,1]) * 1e-6
+    on_rate = events[events[:,3 == 1]].shape[0] / time_range
+    off_rate = events[events[:,3 == 0]].shape[0] / time_range
+    return on_rate, off_rate
+
+def trim_events(events, trim_time):
+    """
+    Trim an event array by removing a time window trim_time from the beginning and end of the array.
+    
+    Args:
+        -   events: A (t,x,y,p) event array
+        -   trim_time: Trim time, in seconds
+    """
+    start = events[0,0]
+    end = events[-1,0]
+    trim_time *= 1e6
+    return events[events[:,0] >= start + trim_time and events[:,0] <= end - trim_time]
+
+def split_on_off(events):
+    """
+    Separate an event array into ON and OFF event arrays.
+    """
+    return events[events[:,3] == 1], events[events[:,3] == 0]
+
+def estimate_threshold_ratio(on_count, off_count, on_noise_rate, off_noise_rate, duration):
+    """
+    Estimate the contrast threshold ratio by subtracting polarity-specific noise estimates from ON
+    and OFF event counts and dividing.
+
+    Args:
+        -   on_count, off_count: Total ON and OFF event counts (per pixel)
+        -   on_noise_rate, off_noise_rate: Estimated ON and OFF noise rates (events / (px * sec))
+        -   duration: Duration that ON and OFF events were collected over (sec)
+
+    This estimates theta_ON / theta_OFF.
+    """
+    return (off_count - off_noise_rate * duration) / (on_count - on_noise_rate * duration)
 
 def main(args):
 
@@ -143,15 +182,12 @@ def main(args):
     num_bins = 360      # Number of bins in a 180 deg rotation
 
     # ROIs are defined manually using registered GT FLIR data.
-    high_dolp_rois = []
-    low_dolp_rois = []
-    roi = {}
-    roi['x0'] = 300
-    roi['x1'] = 305
-    roi['y0'] = 200
-    roi['y1'] = 205
+    patch_size = 8
+    high_dolp_patches = []
+    high_dolp_patches.append((0,0))     # Patch origin
 
-    # Load input files
+    # TODO: Wrap everything below in a loop over all bias configs
+
     os.makedirs(args.output_dir, exist_ok=True)
 
     rotation_path = None
@@ -189,26 +225,66 @@ def main(args):
             num_periods = row['num_periods']
 
     # Load events
-    events = convert_raw_events(rotation_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
+    rotation_events = convert_raw_events(rotation_path, delta_t=delta_t)      # (N, 4) with columns (t, x, y, p)
+    static_events = convert_raw_events(static_path, delta_t=delta_t)
+
+    # Trim events as a safeguard against any artifacts due to recording start
+    start_time = static_events[0,0]
+    static_events = static_events[static_events[:,0] >= start_time + 1e6]
 
     # --- PRE-PROCESSING --- 
 
-    # Process position data
-    # 1. Host time --> EVS time
-    # 2. Stepper position --> LP angle (in deg)
-
     positions_arr = convert_positions(positions, ts_samples, consts)
+    # Note: From this point on, positions_arr values are treated as exactly correct
 
     # Sanity check: Are positions strictly increasing?
     positions_sorted = np.all(np.diff(positions_arr) > 0)
     print("positions_sorted (time, angle):")
     print(positions_sorted)
 
-    # Generate phase histograms
-
     step_size = 180 / num_bins
     boundary_angles = np.arange(start_angle, start_angle + (180.0 * num_periods) + step_size, step_size)     # End argument is exclusive, but we need the last boundary 
+    # Before interpolating, trim positions_arr such that stage acceleration does not skew linear model
+    positions_arr = np.where(positions_arr[:,1] >= boundary_angles[0] and positions_arr <= boundary_angles[-1])
+    trim_mask = positions_arr[:,1] >= boundary_angles[0] and positions_arr[:,1] <= boundary_angles[-1]
+    positions_arr = positions_arr[trim_mask]
+    # Get boundary times
     boundary_times = np.interp(boundary_angles, positions_arr[:,1], positions_arr[:,0])
+    # Trim rotation events
+    rotation_events = rotation_events[rotation_events[:,0] >= boundary_times[0] and rotation_events[:,0] < boundary_times[-1]]
+
+    # For each patch
+    for patch in high_dolp_patches:
+        # Patch slice object
+        patch_slice = np.s_[:, patch[0]:patch[0]+patch_size, patch[1]:patch[1]+patch_size, :]
+        static_patch = static_events[patch_slice]
+        rotation_patch = rotation_events[patch_slice]
+        # Get noise estimates (per pixel)
+
+        time_range = (static_events[-1,1] - static_events[0,1]) * 1e-6
+        on_noise, off_noise = split_on_off(static_events)
+        on_noise_rate = on_noise.shape[0] / (time_range * patch_size ** 2)
+        off_noise_rate = off_noise.shape[0] / (time_range * patch_size ** 2)
+
+        threshold_ratios = []        
+        # For each rotation
+        for i in range(num_periods):
+            start = i * num_bins
+            bin_bounds = boundary_times[start:start + num_bins + 1]       # Include rightmost boundary
+            # Select events within one period
+            rotation_patch = rotation_patch[rotation_patch[:,0] >= bin_bounds[0] and
+                                            rotation_patch[:,0] < bin_bounds[-1]]
+
+            # Get average ON and OFF counts (per pixel)
+            on_rotation, off_rotation = split_on_off(rotation_patch)
+            avg_on_count = on_rotation.shape[0] / (patch_size ** 2)
+            avg_off_count = off_rotation.shape[0] / (patch_size ** 2)
+            period_duration = bin_bounds[-1] - bin_bounds[0]
+
+            # Estimate threshold ratio
+            threshold_ratios.append(estimate_threshold_ratio(avg_on_count, avg_off_count,
+                                                             on_noise_rate, off_noise_rate,
+                                                             period_duration))
 
     # --- PROCESSING ---
     # Metrics to report:
