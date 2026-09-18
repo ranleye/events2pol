@@ -67,7 +67,7 @@ def main(args):
 
     # Load scene files
     for file in os.listdir(args.input):
-        if file.endswith('events.raw'):
+        if file.endswith('rotation.raw'):
             events_path = os.path.join(args.input, file)
         if file.endswith('positions.npy'):
             positions_path = os.path.join(args.input, file)

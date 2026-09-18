@@ -20,6 +20,20 @@ import os
 import numpy as np
 import pandas as pd
 
+# Creating a file with this name inside --output-dir pauses the sweep at the next configuration
+# boundary; deleting it resumes. See wait_while_paused().
+PAUSE_FILENAME = 'PAUSE'
+
+# Files a single configuration's directory holds. Used to clear a previous interrupted attempt
+# before re-recording. The .tmp_index entries are written by the Metavision SDK alongside each
+# .raw when it is read back, not by this script.
+CONFIG_OUTPUT_FILES = ('rotation.raw', 'static.raw', 'positions.npy', 'ts_samples.npy',
+                       'other_data.csv', 'rotation.raw.tmp_index', 'static.raw.tmp_index')
+
+# Marks a configuration that ran every step to completion. Written last in the loop body, after
+# both recordings and both .npy saves, so its presence cannot precede any of them.
+COMPLETION_MARKER = 'other_data.csv'
+
 def record_events(device, log_path, max_duration, ts_samples=None, recording_started=None, stopped_moving=None):
     """
     ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
@@ -204,6 +218,57 @@ def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias
         if value is not None:
             i_ll_biases.set(bias_name, value)
 
+def wait_while_paused(output_dir, poll_interval=2.0):
+    """
+    Blocks while a file named PAUSE_FILENAME exists in output_dir. Returns immediately otherwise.
+
+    Create that file to pause the sweep, delete it to resume.
+
+    A file is used rather than a keypress for two reasons. The sweep spends nearly all of its time
+    inside Metavision's window loop, whose existing key handler only runs during a recording, which
+    is exactly when pausing is not possible. And a file works whether or not an interactive
+    terminal is attached, so the sweep can still be paused when it is run over a remote session.
+
+    Pausing takes effect between configurations, never inside one: a rotation recording must cover
+    its 180 deg periods continuously while the stage turns, so there is no safe point to stop
+    within a configuration. The stage is repositioned to the start angle at the beginning of every
+    recording, so it does not matter where it was left standing while paused.
+    """
+    pause_path = os.path.join(output_dir, PAUSE_FILENAME)
+    if not os.path.exists(pause_path):
+        return
+
+    print(f"Paused: '{pause_path}' exists. Delete it to resume.")
+    while os.path.exists(pause_path):
+        time.sleep(poll_interval)
+    print("Resuming sweep.")
+
+def config_is_complete(config_dir) -> bool:
+    """
+    True if config_dir holds a configuration that ran every step to completion.
+
+    Only the completion marker is checked. It is written last, so it cannot exist unless every
+    preceding step of that configuration finished.
+    """
+    return os.path.exists(os.path.join(config_dir, COMPLETION_MARKER))
+
+def clear_stale_outputs(config_dir):
+    """
+    Deletes any outputs a previous, interrupted attempt at this configuration left behind.
+
+    Called once the decision to record the configuration has been made, so anything already in the
+    directory is known to be stale. Two failures this prevents: log_raw_data() opening an existing
+    path is not guaranteed to truncate it, and a leftover positions.npy or .raw.tmp_index sitting
+    beside a freshly recorded .raw would be read as though it belonged to that recording.
+
+    Only the filenames this script writes are removed, so anything else placed in the directory is
+    left alone.
+    """
+    for name in CONFIG_OUTPUT_FILES:
+        path = os.path.join(config_dir, name)
+        if os.path.exists(path):
+            os.remove(path)
+
 def main(args):
     # Device initialization
     instruments.init_logger("INFO")
@@ -213,6 +278,10 @@ def main(args):
     device = initiate_device("")
 
     num_periods = 6
+    # Length of the per-configuration noise reference recording, in seconds. eval_bias_configs
+    # discards the first second of it as a recording-start safeguard, so the noise rates are
+    # measured over one second less than this.
+    static_duration = 8.0
 
     # Set recording configuration
     config = {}
@@ -251,10 +320,20 @@ def main(args):
 
     diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
 
+    # Materialized so the sweep's length is known up front, for the progress counter below.
+    sweep_configs = list(zip(diff_off_vals.ravel().tolist(), diff_on_vals.ravel().tolist(),
+                             fo_vals.ravel().tolist(), hpf_vals.ravel().tolist()))
+
+    # Created here rather than only as a side effect of the first configuration's makedirs, so
+    # that the PAUSE file has somewhere to go before the sweep reaches that point.
+    if args.output_dir:
+        os.makedirs(args.output_dir, exist_ok=True)
+
+    print(f"Sweep covers {len(sweep_configs)} bias configurations. Pause it at any time by "
+          f"creating '{os.path.join(args.output_dir, PAUSE_FILENAME)}'.")
+
     # count = 0
-    for diff_off, diff_on, fo, hpf in zip(diff_off_vals.ravel().tolist(), diff_on_vals.ravel().tolist(),
-                                          fo_vals.ravel().tolist(), hpf_vals.ravel().tolist()):
-        # Set biases
+    for config_index, (diff_off, diff_on, fo, hpf) in enumerate(sweep_configs, start=1):
         manual_biases = {
             "bias_diff_off": diff_off,
             "bias_diff_on": diff_on,
@@ -262,42 +341,67 @@ def main(args):
             "bias_hpf": hpf,
         }
 
-        print(f"-- Setting manual biases: "
-            f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
-        set_biases(device, **manual_biases)     # all biases should be integers
-        
-        full_name = f"{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}"
-        rotation_path = f'{full_name}_rotation.raw'
-        static_path = f'{full_name}_static.raw'
-        positions_path = f'{full_name}_positions.npy'
-        ts_samples_path = f'{full_name}_ts_samples.npy'
-        csv_path = f'{full_name}_other_data.csv'
-        if args.output_dir != "":
-            rotation_path = os.path.join(args.output_dir, rotation_path)
-            static_path = os.path.join(args.output_dir, static_path)
-            positions_path = os.path.join(args.output_dir, positions_path)
-            ts_samples_path = os.path.join(args.output_dir, ts_samples_path)
-            csv_path = os.path.join(args.output_dir, csv_path)
+        # One directory per bias configuration. eval_bias_configs.find_scene_files() expects
+        # exactly one file per suffix in the directory it is given, so configurations cannot share
+        # a directory. The bias values identify the directory; the files inside are named by role
+        # only, since repeating the configuration in every filename adds nothing.
+        config_name = f"{config['scene_name']}_off_{diff_off}_on_{diff_on}_fo_{fo}_hpf_{hpf}"
+        config_dir = os.path.join(args.output_dir, config_name)
+        rotation_path = os.path.join(config_dir, 'rotation.raw')
+        static_path = os.path.join(config_dir, 'static.raw')
+        positions_path = os.path.join(config_dir, 'positions.npy')
+        ts_samples_path = os.path.join(config_dir, 'ts_samples.npy')
+        csv_path = os.path.join(config_dir, 'other_data.csv')
 
-        # Record while rotating
-        print(f"Recording for {num_periods} periods.")
-        positions, ts_samples = record_angle_sweep(config, stage, device, rotation_path)     # Returns lists of tuples
-        print("Rotation recording complete. Recording noise reference.")
-        # Record with no rotation (noise reference, 5 sec)
-        record_events(device, static_path, 8.0)
-        print("Noise reference recording complete. Saving additional data.")
+        progress = f"[{config_index}/{len(sweep_configs)}]"
 
-        np.save(positions_path, np.array(positions))
-        np.save(ts_samples_path, np.array(ts_samples))
+        # Checked before any work for this configuration, so a pause takes effect at the earliest
+        # configuration boundary after the file appears.
+        wait_while_paused(args.output_dir)
 
-        # Save csv containing start_angle and num_periods
-        other_data = {
-            'start_angle': config['start_angle'],
-            'num_periods': num_periods
-        }
-        df = pd.DataFrame([other_data])
-        df.to_csv(csv_path, index=False)
-        print("Results saved.")
+        if args.resume and config_is_complete(config_dir):
+            print(f"{progress} {config_name}: already recorded, skipping.")
+            continue
+
+        # A sweep is a long unattended run, so one bad configuration should cost only itself.
+        try:
+            os.makedirs(config_dir, exist_ok=True)
+            # Past this point the configuration is being recorded, so anything already in its
+            # directory belongs to an earlier interrupted attempt.
+            clear_stale_outputs(config_dir)
+
+            print(f"{progress} -- Setting manual biases: "
+                f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
+            set_biases(device, **manual_biases)     # all biases should be integers
+
+            # Record while rotating
+            print(f"Recording for {num_periods} periods.")
+            positions, ts_samples = record_angle_sweep(config, stage, device, rotation_path)     # Returns lists of tuples
+            print("Rotation recording complete. Recording noise reference.")
+            # Record with no rotation (noise reference)
+            record_events(device, static_path, static_duration)
+            print("Noise reference recording complete. Saving additional data.")
+
+            np.save(positions_path, np.array(positions))
+            np.save(ts_samples_path, np.array(ts_samples))
+
+            # Save csv containing start_angle, num_periods, and the biases this recording used.
+            # The biases are already in the directory name; they are repeated here so that a
+            # configuration can be read back without parsing a path.
+            other_data = {
+                'start_angle': config['start_angle'],
+                'num_periods': num_periods,
+                **manual_biases,
+            }
+            df = pd.DataFrame([other_data])
+            df.to_csv(csv_path, index=False)
+            print("Results saved.")
+        except KeyboardInterrupt:
+            # Ctrl-C should end the whole sweep, not advance to the next configuration.
+            raise
+        except Exception as exc:
+            print(f"Configuration {config_name} failed: {exc!r} --- skipping.")
+            continue
 
     del device
 
@@ -305,9 +409,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Script for automatic recording of bias configuration sweep",
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
-        '-o', '--output-dir', default="", help="Directory where to create RAW file with recorded event data")
+        '-o', '--output-dir', default="",
+        help="Directory to hold one subdirectory per bias configuration. Defaults to the working "
+             "directory.")
     parser.add_argument(
-        '-n', '--name', default="", help="Scene name")
+        '-n', '--name', required=True,
+        help="Scene name. Prefixes every configuration's directory name.")
+    parser.add_argument(
+        '-r', '--resume', action='store_true',
+        help="Skip configurations already recorded in --output-dir, instead of recording them "
+             "again. Use this to continue an interrupted sweep.")
 
     args = parser.parse_args()
     main(args)
