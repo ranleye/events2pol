@@ -25,6 +25,11 @@ import numpy as np
 # scale factor between the camera's timestamp domain and host wall-clock seconds.
 US_PER_S = 1_000_000
 
+# EVT3 encodes event times in a 24-bit microsecond field, so the encoded time wraps every 2**24 us
+# (~16.78 s). A decoder recovers absolute time by counting those wraps as it goes, and that count
+# lives only in the decoder's state -- it is never written to the file. See convert_positions().
+EVT3_WRAP_US = 2 ** 24
+
 # BSC203-specific parameters (for converting raw stepper counts --> LP angle in degrees)
 MOTOR_STAGE_RATIO = 66
 MOTOR_FREV_STEP = 409_600
@@ -35,6 +40,30 @@ LP_ANGLE_OFFSET = 51.15
 
 # Default EventsIterator slice size, in microseconds.
 DEFAULT_DELTA_T = 1_000_000
+
+# Maximum tolerable event rate, in events per second. A recording that exceeds this is treated as
+# unusable, and its bias configuration is skipped.
+MAX_EVENT_RATE = 100_000_000
+
+# Lowest harmonic included in the noise-floor estimate. k=0 is DC and k=1 is the fundamental the
+# metrics are about. k=2 and k=3 are excluded as well, because a mis-estimated threshold ratio and
+# a non-uniform stage velocity both distort the waveform in ways that put real (non-noise) power
+# into the low harmonics.
+FLOOR_K_MIN = 4
+
+class EventRateExceeded(Exception):
+    """
+    Raised when a recording's event rate exceeds MAX_EVENT_RATE.
+
+    Carries the measured rate and the offending file so the caller can report which recording was
+    skipped. Raised rather than exiting so that the decision to skip or stop belongs to the
+    caller, not to the reader.
+    """
+    def __init__(self, rate: float, path):
+        self.rate = rate
+        self.path = Path(path)
+        super().__init__(f"Event rate exceeds {MAX_EVENT_RATE / 1e6:.0f} MEv/s "
+                         f"(measured {rate:.3e} events/s in {self.path.name}).")
 
 # Filename suffix --> key each scene file is looked up by. Exactly one file per suffix is expected.
 SCENE_FILE_SUFFIXES = {
@@ -93,13 +122,41 @@ def load_scene_metadata(csv_path) -> tuple:
     # csv values are read as strings; cast to the types the angle arithmetic expects.
     return float(row['start_angle']), int(row['num_periods'])
 
-def convert_positions(positions: np.ndarray, ts_samples: np.ndarray) -> np.ndarray:
+def convert_positions(positions: np.ndarray, ts_samples: np.ndarray,
+                      event_ts_range: tuple) -> np.ndarray:
     """
     Converts timestamps and positions as a pre-processing step.
-    1. Host time --> EVS time
+    1. Host time --> EVS time, in the recorded file's timestamp domain
     2. Stepper position --> LP angle (in deg)
 
     In addition, duplicate positions are removed.
+
+    Args:
+        -   positions: (num_positions, 2) array of (host time, raw stepper position)
+        -   ts_samples: (num_samples, 2) array of (host time, event timestamp in us)
+        -   event_ts_range: (first, last) event timestamp of the rotation recording, as read with
+            do_time_shifting=False
+
+    Raises:
+        ValueError if positions or ts_samples is empty, or if the wrap count cannot be recovered
+        consistently (see below).
+
+    Notes:
+        - ts_samples timestamps are produced by the live decoder, which had been counting EVT3
+          wraps ever since the device started streaming. Logging writes the encoded bytes from the
+          point recording began, so a fresh decoder reading that file starts its wrap counter at
+          zero and reports every event n * EVT3_WRAP_US earlier than the live decoder did. n is
+          not recorded anywhere, which is why it has to be recovered here.
+        - Recovering it is possible because the two clocks can only differ by a whole number of
+          wraps. The ratio's fractional part is the sub-wrap lag between whichever two instants
+          are being compared, and rounding discards it.
+        - n is computed independently from the first and last event, and the two must agree. The
+          failure this guards against is silent: an uncorrected offset makes np.interp clamp every
+          event onto an end of the position series, which yields empty phase histograms rather
+          than an error.
+        - The correction is applied to the positions rather than to the events, because the two
+          series only need to share a domain and the position series is orders of magnitude
+          smaller.
     """
 
     if len(ts_samples) == 0 or len(positions) == 0:
@@ -113,6 +170,30 @@ def convert_positions(positions: np.ndarray, ts_samples: np.ndarray) -> np.ndarr
     # units of the 't' field on the event arrays.
     offset = statistics.median(host_t - event_ts / US_PER_S for host_t, event_ts in ts_samples)
     position_arr[:,0] = (position_arr[:,0] - offset) * US_PER_S
+
+    # Recover the wrap count and move the positions from the live decoder's clock into the file's.
+    # Logging starts before the first ts_sample is taken and stops after the last, so the file
+    # brackets the ts_samples series: the first difference below sits just above n whole wraps and
+    # the second just below it, and both round to n.
+    first_event_ts, last_event_ts = (float(t) for t in event_ts_range)
+    n_from_first = round((float(ts_samples[0,1]) - first_event_ts) / EVT3_WRAP_US)
+    n_from_last = round((float(ts_samples[-1,1]) - last_event_ts) / EVT3_WRAP_US)
+
+    if n_from_first != n_from_last:
+        raise ValueError(
+            f"Inconsistent EVT3 wrap count: {n_from_first} from the first event, "
+            f"{n_from_last} from the last. The position series and the recording may not "
+            f"correspond to each other.")
+    if n_from_first < 0:
+        raise ValueError(
+            f"Recovered a negative EVT3 wrap count ({n_from_first}). The file's decoder cannot "
+            f"be ahead of the live one, so the position series and the recording may not "
+            f"correspond to each other.")
+
+    if n_from_first:
+        print(f"convert_positions: correcting for {n_from_first} EVT3 timestamp wrap(s) "
+              f"({n_from_first * EVT3_WRAP_US / US_PER_S:.3f} s).")
+    position_arr[:,0] -= n_from_first * EVT3_WRAP_US
 
     # LP angle (in deg)
     position_arr[:,1] = (position_arr[:,1] * 360) / (MOTOR_STAGE_RATIO * MOTOR_FREV_STEP)
@@ -135,6 +216,9 @@ def convert_raw_events(input_raw_path, delta_t: int = DEFAULT_DELTA_T) -> np.nda
     Output:
         Metavision structured array with fields 't' (microseconds), 'x', 'y', and 'p'
 
+    Raises:
+        EventRateExceeded if any slice's event rate is above MAX_EVENT_RATE.
+
     Notes:
         - Types should be recast before writing to .h5 file
         - Timestamps should remain unmodified to match format used in positions array
@@ -143,35 +227,23 @@ def convert_raw_events(input_raw_path, delta_t: int = DEFAULT_DELTA_T) -> np.nda
     mv_iterator = EventsIterator(input_path=str(input_raw_path), delta_t=delta_t,
                                  do_time_shifting=False)
     chunks = []
+    # Each slice spans delta_t microseconds, so its event count converts straight to a rate.
+    slice_seconds = delta_t / US_PER_S
 
     for evs in mv_iterator:
         if len(evs) == 0:
             continue
+        # Checked per slice, before the full array is built: a recording this noisy may be too
+        # large to hold in memory. The final slice may be shorter than delta_t, which can only
+        # understate its rate, so this cannot raise on a recording that is actually within range.
+        rate = len(evs) / slice_seconds
+        if rate > MAX_EVENT_RATE:
+            raise EventRateExceeded(rate, input_raw_path)
         chunks.append(evs)
 
     events = np.concatenate(chunks, axis=0)
 
     return events
-
-def long_dft_roi(events: np.ndarray, roi: dict):
-    """
-    Computes 1-D DFT of event time series within a specified ROI.
-
-    Input:
-        events: Structured event array with fields 't', 'x', 'y', 'p'
-        roi:    Dict specifying ROI bounds
-
-    Returns:
-        on_dft: DFT of ON events
-        off_dft: DFT of OFF events
-
-    Notes:
-        1. ROI should be chosen such that pixels receive approx. uniform polarization.
-        2. ROI pixels are spatially collapsed and treated as a single pixel.
-        3. Output is used for diagnostic purposes only.
-    """
-
-    raise NotImplementedError
 
 def split_on_off(events):
     """
@@ -275,6 +347,195 @@ def build_phase_histograms(on_phases: np.ndarray, off_phases: np.ndarray,
 
     return histograms
 
+def reconstruct_log_intensity(histogram: np.ndarray, threshold_ratio: float) -> tuple:
+    """
+    Reconstructs one rotation's log-intensity waveform from its ON/OFF phase histograms.
+
+    Each ON event means the log intensity rose by the ON contrast threshold, each OFF event that
+    it fell by the OFF threshold, so the running sum of (theta_ON * ON - theta_OFF * OFF) per bin
+    recovers the waveform up to an additive constant.
+
+    Args:
+        -   histogram: (2, num_bins) counts for one rotation. Index 0 is ON, index 1 is OFF.
+        -   threshold_ratio: theta_ON / theta_OFF for this rotation, as returned by
+            estimate_threshold_ratio().
+
+    Returns:
+        (log_intensity, residual, residual_norm), or (None, nan, nan) when threshold_ratio is not
+        finite, so the caller can drop that rotation rather than propagate a NaN waveform.
+
+        -   log_intensity: (num_bins,) closed waveform
+        -   residual: Non-closure measured before detrending, in the waveform's own units
+        -   residual_norm: abs(residual) divided by the closed waveform's standard deviation
+
+    Notes:
+        - Only the threshold ratio is needed, not the thresholds themselves. Writing
+          theta_ON = alpha * r and theta_OFF = alpha, alpha multiplies the whole waveform and so,
+          by linearity, every DFT coefficient. Both metrics downstream are ratios of DFT
+          quantities, so alpha cancels and is simply dropped here.
+        - residual is reported because it is not guaranteed to be zero even though
+          estimate_threshold_ratio() is derived from the closure condition: that estimate uses
+          noise-corrected counts, while the histogram holds raw counts. A large residual therefore
+          marks a patch where the noise correction is doing much of the work.
+        - residual on its own carries the unknown scale alpha, so it is not comparable between
+          patches or bias configurations. residual_norm is, which is why both are returned.
+    """
+    # NaN arrives from estimate_threshold_ratio() when a patch produced no more ON events than
+    # its noise estimate accounts for. There is no waveform to build in that case.
+    if not np.isfinite(threshold_ratio):
+        return None, float('nan'), float('nan')
+
+    num_bins = histogram.shape[1]
+
+    # Per-bin change in log intensity.
+    increments = threshold_ratio * histogram[0] - histogram[1]
+    log_intensity = np.cumsum(increments)
+
+    # Captured before the detrend below absorbs it.
+    residual = float(log_intensity[-1])
+
+    # Enforce closure: over a full 180 deg period the scene returns to its starting polarization
+    # state, so the waveform must return to its starting value. Subtracting a ramp that reaches
+    # exactly `residual` over the num_bins samples removes the accumulated drift.
+    #
+    # arange(1, num_bins + 1) rather than arange(num_bins) because cumsum's first element already
+    # contains one increment, so sample j sits j+1 increments into the period. This makes the
+    # sequence exactly circular, which matters: the whitening weight in noise_floor() is derived
+    # from a circular first-difference identity that only holds for a genuinely periodic waveform.
+    log_intensity = log_intensity - np.arange(1, num_bins + 1) * (residual / num_bins)
+
+    waveform_scale = log_intensity.std()
+    residual_norm = abs(residual) / waveform_scale if waveform_scale > 0 else float('nan')
+
+    return log_intensity, residual, residual_norm
+
+def stability_q(c1: np.ndarray) -> float:
+    """
+    Shot-to-shot stability of the fundamental DFT coefficient. Lower is better.
+
+    Q = std(c1) / abs(mean(c1)), a coefficient of variation: scatter over signal, essentially an
+    inverse SNR.
+
+    Args:
+        -   c1: 1-D complex array with one fundamental coefficient per single-shot measurement,
+            such as the rotations of a single patch
+
+    Returns:
+        Q, or NaN if fewer than two measurements are available.
+
+    Notes:
+        - np.std on a complex array computes sqrt(sum(abs(x - mean)**2) / (N - ddof)) internally
+          and returns a real number, so no explicit mean subtraction is needed.
+        - The denominator is abs(mean(c1)), the magnitude of the coherent mean, rather than the
+          mean of the magnitudes. Averaging coherently means phase scatter shrinks it, which is
+          the intended behaviour: phase instability genuinely degrades the measurement, and using
+          the mean of magnitudes would hide exactly what Q exists to catch.
+    """
+    if len(c1) < 2:
+        return float('nan')
+    return float(np.std(c1, ddof=1) / np.abs(c1.mean()))
+
+def pooled_relative_q(c1: np.ndarray) -> tuple:
+    """
+    Shot-to-shot stability pooled over a grid of single-shot measurements. Lower is better.
+
+    Each measurement is expressed relative to its own patch's coherent mean before pooling, so
+    that systematic differences between patches do not count as scatter.
+
+    Args:
+        -   c1: (num_patches, num_periods) complex array, NaN where a measurement is unusable
+
+    Returns:
+        (Q, dof). dof is the number of complex degrees of freedom the estimate rests on, which the
+        caller needs in order to state Q's own uncertainty. Q is NaN and dof is 0 when no patch
+        has two usable measurements.
+
+    Notes:
+        - For patch p with mean m_p, each sample becomes e_pr = c_pr / m_p - 1. Dividing by a
+          complex number removes both that patch's signal magnitude (DoLP times intensity) and its
+          phase (AoP), leaving the fractional deviation of one shot from its own patch's mean.
+          Q is then sqrt(sum(abs(e)**2) / dof).
+        - dof is sum over patches of (valid measurements - 1), because one complex mean is
+          estimated per patch. Substituting the per-patch definition of Q shows that Q**2 is the
+          mean of the per-patch Q**2 values weighted by each patch's own degrees of freedom, which
+          is the pooled standard deviation of analysis of variance. A patch with one usable
+          measurement therefore contributes nothing to either sum, and one with none is ignored.
+        - Because the residuals are fractional, pooling them assumes the patches have comparable
+          relative scatter, which means comparable signal strength. Patches in a set do not have
+          to share an AoP for this to hold, but they should share a DoLP range.
+        - A patch whose coherent mean is zero would divide by zero, so it is left out. This
+          requires exactly zero and is not the same as a weak patch, whose small mean legitimately
+          produces large relative scatter.
+    """
+    squared_residuals = 0.0
+    dof = 0
+
+    for row in c1:
+        samples = row[np.isfinite(row)]
+        if samples.size < 2:
+            continue
+        mean = samples.mean()
+        if mean == 0:
+            continue
+        squared_residuals += float((np.abs(samples / mean - 1.0) ** 2).sum())
+        dof += samples.size - 1
+
+    if dof < 1:
+        return float('nan'), 0
+    return float(np.sqrt(squared_residuals / dof)), dof
+
+def noise_floor(spectrum: np.ndarray, k_min: int = FLOOR_K_MIN) -> float:
+    """
+    Estimates the noise power at the fundamental, from the harmonics above the signal.
+
+    Args:
+        -   spectrum: rfft of one rotation's reconstructed log-intensity waveform
+        -   k_min: Lowest harmonic included in the estimate
+
+    Returns:
+        Estimated mean noise power at k=1, in the same units as abs(spectrum)**2.
+
+    Notes:
+        - The waveform is a running sum, and summation is the filter H(z) = 1 / (1 - 1/z). Its
+          squared magnitude response is abs(1 - exp(-2j*pi*k/B))**2 = 4 * sin(pi*k/B)**2, so the
+          per-bin counting noise, which is close to white, is shaped into a random walk with a
+          1/k**2 spectrum. Taking a flat median over high harmonics would therefore measure the
+          floor where the summation has suppressed it most: at B=360 the weight differs by a
+          factor of roughly 13000 between k=1 and k=B/2.
+        - Multiplying by that same weight undoes the shaping and recovers the flat increment
+          spectrum, so the median is estimating one well-defined quantity. Dividing by the weight
+          at k=1 then refers the result back to the harmonic the signal occupies.
+        - The 1/ln(2) factor converts a median to a mean: for real and imaginary parts that are
+          independent zero-mean Gaussians, abs(spectrum[k])**2 is exponentially distributed, and
+          an exponential's median is ln(2) times its mean. That identity needs the values being
+          medianed to be identically distributed, which they are only after whitening, so the two
+          corrections are not independent of each other.
+        - The median, rather than the mean, keeps a single contaminated harmonic from inflating
+          the estimate.
+        - B is recovered from the rfft output length, which assumes an even bin count. The bin
+          count is set in main() and is even.
+    """
+    num_bins = 2 * (len(spectrum) - 1)
+    k = np.arange(len(spectrum))
+    weights = 4.0 * np.sin(np.pi * k / num_bins) ** 2
+
+    band = slice(k_min, len(spectrum))
+    whitened_power = np.abs(spectrum[band]) ** 2 * weights[band]
+
+    return float(np.median(whitened_power) / np.log(2) / weights[1])
+
+def snr_single(spectrum: np.ndarray, k_min: int = FLOOR_K_MIN) -> float:
+    """
+    Single-rotation signal-to-floor ratio: fundamental power over the estimated noise floor.
+
+    Args:
+        -   spectrum: rfft of one rotation's reconstructed log-intensity waveform
+        -   k_min: Lowest harmonic included in the floor estimate
+
+    A value near 1 means the fundamental is not resolved above the noise for a single rotation.
+    """
+    return float(np.abs(spectrum[1]) ** 2 / noise_floor(spectrum, k_min))
+
 def evaluate_patch(rotation_events: np.ndarray, static_events: np.ndarray,
                    positions_arr: np.ndarray, patch: tuple, patch_size: int,
                    period_edges: np.ndarray, period_durations: np.ndarray,
@@ -332,29 +593,45 @@ def evaluate_patch(rotation_events: np.ndarray, static_events: np.ndarray,
         'off_noise_rate': off_noise_rate,
     }
 
-def evaluate_scene(scene_dir, patches: list, patch_size: int, num_bins: int,
-                   delta_t: int = DEFAULT_DELTA_T) -> list:
+def evaluate_scene(scene_dir, patch_sets: dict, patch_size: int, num_bins: int,
+                   delta_t: int = DEFAULT_DELTA_T) -> dict:
     """
     Runs the full evaluation for one bias configuration's recording directory.
 
     Args:
         -   scene_dir: Directory holding one bias configuration's recording
-        -   patches: List of (x, y) patch origins to evaluate
-        -   patch_size: Side length of each patch, in pixels
+        -   patch_sets: Dict mapping a set name to a list of (x, y) patch origins. Every patch in a
+            set is expected to see the same polarization state.
+        -   patch_size: Side length of each patch, in pixels. Shared by every patch in every set.
         -   num_bins: Number of phase bins per 180 deg period
         -   delta_t: EventsIterator slice size, in microseconds
 
     Returns:
-        One metrics dict per entry in patches (see evaluate_patch).
+        Dict mapping each set name to a list with one metrics dict per patch (see
+        evaluate_patch), in the order the patches were given.
+
+    Raises:
+        EventRateExceeded if either recording's event rate is above MAX_EVENT_RATE.
     """
     scene_files = find_scene_files(scene_dir)
     start_angle, num_periods = load_scene_metadata(scene_files['other_data'])
+
+    # Load events. Done before the position pre-processing below so that a recording whose event
+    # rate disqualifies it is rejected without any of that work being spent on it first.
+    rotation_events = convert_raw_events(scene_files['rotation'], delta_t=delta_t)
+    static_events = convert_raw_events(scene_files['static'], delta_t=delta_t)
+
+    # Trim events as a safeguard against any artifacts due to recording start
+    static_events = static_events[static_events['t'] >= static_events['t'][0] + US_PER_S]
 
     # --- PRE-PROCESSING ---
 
     positions = np.load(scene_files['positions'])
     ts_samples = np.load(scene_files['ts_samples'])
-    positions_arr = convert_positions(positions, ts_samples)
+    # The rotation recording's own timestamps define the domain the positions are mapped into.
+    # Events are time-sorted, so the first and last entries bound the file.
+    positions_arr = convert_positions(positions, ts_samples,
+                                      (rotation_events['t'][0], rotation_events['t'][-1]))
     # Note: From this point on, positions_arr values are treated as exactly correct
 
     # Sanity check: Are positions strictly increasing?
@@ -362,41 +639,237 @@ def evaluate_scene(scene_dir, patches: list, patch_size: int, num_bins: int,
     positions_sorted = np.all(np.diff(positions_arr, axis=0) > 0, axis=0)
     print(f"positions_sorted (time, angle): {positions_sorted}")
 
-    # Load events
-    rotation_events = convert_raw_events(scene_files['rotation'], delta_t=delta_t)
-    static_events = convert_raw_events(scene_files['static'], delta_t=delta_t)
-
-    # Trim events as a safeguard against any artifacts due to recording start
-    static_events = static_events[static_events['t'] >= static_events['t'][0] + US_PER_S]
-
     period_edges, period_durations = compute_period_edges(start_angle, num_periods, positions_arr)
 
-    return [evaluate_patch(rotation_events, static_events, positions_arr, patch, patch_size,
-                           period_edges, period_durations, num_bins)
-            for patch in patches]
+    # Sets are only a grouping: each patch is evaluated on its own, and grouping only affects how
+    # the results are pooled later in analyze_patch_set().
+    return {name: [evaluate_patch(rotation_events, static_events, positions_arr, patch,
+                                  patch_size, period_edges, period_durations, num_bins)
+                   for patch in patches]
+            for name, patches in patch_sets.items()}
+
+def phase_angle_deg(c1):
+    """
+    Phase angle of a fundamental coefficient, in degrees over [0, 180).
+
+    np.fft.rfft uses exp(-2j*pi*j*k/B). With bin j at angle 180*j/B from the period start, a
+    waveform A*cos(2*(theta - phi)) gives c1 = (A*B/2) * exp(-2j*phi), so phi = -angle(c1) / 2.
+
+    This equals the AoP only up to a constant offset and a direction convention, neither of which
+    has been calibrated against ground truth yet. Accepts scalars or arrays; NaN stays NaN.
+    """
+    return (np.rad2deg(-np.angle(c1)) / 2.0) % 180.0
+
+def patch_spectra(patch_metrics: dict, k_min: int = FLOOR_K_MIN) -> dict:
+    """
+    Reconstructs and transforms every rotation of one patch.
+
+    Args:
+        -   patch_metrics: One dict as returned by evaluate_patch()
+        -   k_min: Lowest harmonic included in the noise-floor estimate
+
+    Returns:
+        Dict of (num_periods,) arrays indexed by rotation, with NaN at rotations whose threshold
+        ratio is undefined:
+            c1: Complex fundamental coefficient
+            snr_single: Single-rotation signal-to-floor ratio
+            closure_residuals, closure_residuals_norm: Non-closure before detrending (see
+            reconstruct_log_intensity)
+
+    Notes:
+        - Arrays are indexed by rotation, with NaN placeholders rather than dropped entries, so
+          that the patches of a set can be stacked into a (num_patches, num_periods) grid.
+        - Each rotation is reconstructed with its own threshold ratio, so each waveform closes on
+          its own counts and the scatter reflects the waveform's shape rather than drift in the
+          overall ON/OFF count balance.
+    """
+    histograms = patch_metrics['phase_histograms']
+    num_periods = histograms.shape[0]
+
+    c1 = np.full(num_periods, np.nan, dtype=complex)
+    snrs = np.full(num_periods, np.nan)
+    residuals = np.full(num_periods, np.nan)
+    residuals_norm = np.full(num_periods, np.nan)
+
+    for i, threshold_ratio in enumerate(patch_metrics['threshold_ratios']):
+        log_intensity, residual, residual_norm = reconstruct_log_intensity(histograms[i],
+                                                                          threshold_ratio)
+        if log_intensity is None:
+            continue
+
+        spectrum = np.fft.rfft(log_intensity)
+        # Index 1 is the fundamental: the polarizer's transmission completes exactly one cycle
+        # over the 180 deg period the histogram spans.
+        c1[i] = spectrum[1]
+        snrs[i] = snr_single(spectrum, k_min)
+        residuals[i] = residual
+        residuals_norm[i] = residual_norm
+
+    return {
+        'c1': c1,
+        'snr_single': snrs,
+        'closure_residuals': residuals,
+        'closure_residuals_norm': residuals_norm,
+    }
+
+def analyze_patch_set(set_metrics: list, k_min: int = FLOOR_K_MIN) -> dict:
+    """
+    Reduces one patch set to the reported bias metrics.
+
+    Every (patch, rotation) pair is one single-shot measurement of the same polarization state,
+    and all of them are pooled into one Q and one SNR summary.
+
+    Args:
+        -   set_metrics: List of dicts as returned by evaluate_patch(), one per patch in the set
+        -   k_min: Lowest harmonic included in the noise-floor estimate
+
+    Returns:
+        Dict with:
+            c1: (num_patches, num_periods) complex fundamental coefficients, NaN where skipped
+            Q: Pooled relative scatter over every valid sample (see pooled_relative_q)
+            q_dof: Complex degrees of freedom behind Q
+            patch_q: (num_patches,) each patch's own Q across its rotations
+            snr_single: (num_patches, num_periods) single-shot SNR, NaN where skipped
+            snr_median: Median of snr_single over every valid sample
+            closure_residuals, closure_residuals_norm: (num_patches, num_periods), NaN where
+            skipped
+            n_valid: Number of valid (patch, rotation) samples
+            skipped: List of (patch index, rotation index) pairs with an undefined threshold ratio
+            set_phase_deg: Phase angle of the coherent mean over every valid sample
+            patch_phase_deg: (num_patches,) phase angle of each patch's own coherent mean
+            patch_phase_deviation_deg: (num_patches,) patch phase minus set phase, in [-90, 90)
+
+    Notes:
+        - Pooling across patches as well as rotations assumes the two are interchangeable sources
+          of single-shot scatter. On the recording in data/orig_events/ the patch-to-patch and
+          rotation-to-rotation scatter matched and showed no shared per-rotation term; see
+          "Experiments to run" in docs/src_overview.md for re-checking this on new data.
+        - Q normalizes each patch by its own coherent mean before pooling, so a patch whose AoP or
+          brightness differs from the rest of the set does not contribute that difference as
+          scatter. What it does require is that the patches have comparable relative scatter,
+          meaning a comparable DoLP range. See pooled_relative_q.
+        - set_phase_deg and patch_phase_deviation_deg are reported for a different reason: they
+          describe how uniform the set's polarization state actually is, which is what the set was
+          selected for, and they are what would have to be checked before pooling raw c1 values.
+          They no longer affect Q.
+        - Every period spans [start_angle + 180*i, start_angle + 180*(i+1)), so bin j of every
+          rotation covers the same absolute LP angle modulo 180 deg, which is what makes c1 phases
+          comparable across rotations.
+    """
+    spectra = [patch_spectra(patch_metrics, k_min) for patch_metrics in set_metrics]
+    c1 = np.stack([spectrum['c1'] for spectrum in spectra])
+    snrs = np.stack([spectrum['snr_single'] for spectrum in spectra])
+
+    # np.isfinite on a complex array is True only where both parts are finite.
+    valid = np.isfinite(c1)
+    pooled = c1[valid]
+
+    nan = float('nan')
+    set_phase = phase_angle_deg(pooled.mean()) if pooled.size else nan
+    patch_phase = np.array([phase_angle_deg(row[np.isfinite(row)].mean())
+                            if np.isfinite(row).any() else nan
+                            for row in c1])
+    # Phase angle is periodic in 180 deg, so the difference is wrapped into [-90, 90).
+    patch_phase_deviation = (patch_phase - set_phase + 90.0) % 180.0 - 90.0
+
+    q, q_dof = pooled_relative_q(c1)
+    # Per patch, for reporting only: shows whether one patch dominates the pooled value.
+    patch_q = np.array([stability_q(row[np.isfinite(row)]) for row in c1])
+
+    return {
+        'c1': c1,
+        'Q': q,
+        'q_dof': q_dof,
+        'patch_q': patch_q,
+        'snr_single': snrs,
+        'snr_median': float(np.median(snrs[valid])) if pooled.size else nan,
+        'closure_residuals': np.stack([spectrum['closure_residuals'] for spectrum in spectra]),
+        'closure_residuals_norm': np.stack([spectrum['closure_residuals_norm']
+                                            for spectrum in spectra]),
+        'n_valid': int(valid.sum()),
+        'skipped': [(int(p), int(r)) for p, r in np.argwhere(~valid)],
+        'set_phase_deg': set_phase,
+        'patch_phase_deg': patch_phase,
+        'patch_phase_deviation_deg': patch_phase_deviation,
+    }
 
 def main(args):
 
     num_bins = 360      # Number of bins in a 180 deg rotation
 
-    # ROIs are defined manually using registered GT FLIR data. Each entry is a patch origin (x, y).
+    # Patch sets are chosen manually from registered GT FLIR data. Each set maps a name to a list
+    # of patch origins (x, y) that see the same polarization state; sets are evaluated
+    # independently of one another. Origins are in full-sensor coordinates: registered GT is in
+    # the 480x640 center crop, whose origin is at (x=320, y=120) on the 1280x720 sensor.
+    # All patches share one size, so Q and SNR are comparable across sets and configurations.
+    # TODO: Replace the placeholder with real sets, including a low-DoLP set.
     patch_size = 8
-    high_dolp_patches = [(0, 0)]
+    patch_sets = {
+        'high_dolp': [(0, 0)],
+    }
 
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
-    # TODO: Loop over every bias config directory rather than evaluating a single one
-    patch_results = evaluate_scene(args.input, high_dolp_patches, patch_size, num_bins)
+    # TODO: Loop over every bias config directory rather than evaluating a single one. Once that
+    # loop exists, the return below becomes a continue, so one unusable recording skips only its
+    # own configuration.
+    try:
+        set_results = evaluate_scene(args.input, patch_sets, patch_size, num_bins)
+    except EventRateExceeded as exc:
+        print(f"{exc} Skipping this bias configuration.")
+        return
 
     # --- PROCESSING ---
-    # Metrics to report:
-    #   - Signal rate balance (use k=1 fundamentals from ON / OFF phase histograms)
-    #   -
-    # Everything below should be performed separately for high-DoLP and low-DoLP ROIs.
+    # TODO: Write results to args.output_dir as a csv rather than only printing them.
 
-    # Build long-series DFT as diagnostic
+    def finite_summary(values, reduce):
+        # Reduces the finite entries of values; NaN if there are none, without numpy's
+        # all-NaN warning.
+        values = np.asarray(values, dtype=float)
+        values = values[np.isfinite(values)]
+        return float(reduce(values)) if values.size else float('nan')
 
-    raise NotImplementedError
+    for set_name, set_metrics in set_results.items():
+        metrics = analyze_patch_set(set_metrics)
+        patches = patch_sets[set_name]
+        num_samples = metrics['c1'].size
+
+        print(f"\n=== Set '{set_name}': {len(patches)} patch(es), {patch_size} px square ===")
+        print(f"  Samples used        : {metrics['n_valid']} of {num_samples} (patch x rotation)")
+        if metrics['skipped']:
+            print(f"  Skipped (patch, rot): {metrics['skipped']} (threshold ratio undefined)")
+
+        # Q is a pooled sample standard deviation, so it carries uncertainty of its own. Each
+        # complex degree of freedom contributes two real ones, so the relative uncertainty on Q is
+        # about 1 / sqrt(4 * dof). This assumes the pooled samples are independent (see
+        # analyze_patch_set). Printed so that small differences in Q between bias configurations
+        # are not over-read.
+        q_dof = metrics['q_dof']
+        q_uncertainty = 1.0 / np.sqrt(4 * q_dof) if q_dof else float('nan')
+
+        print(f"  Q                   : {metrics['Q']:.4f}  (lower is better; ~"
+              f"{100 * q_uncertainty:.0f}% relative uncertainty at dof={q_dof})")
+        print(f"  SNR_single (median) : {metrics['snr_median']:.3f}  (higher is better; ~1 means "
+              f"the fundamental is not resolved in a single shot)")
+        print(f"  Set phase angle     : {metrics['set_phase_deg']:.2f} deg")
+
+        # One line per patch. 'Q' is that patch's own scatter, and the set's Q is the pooled
+        # version of this column, so a single large entry identifies which patch dominates.
+        # A large phase deviation means the patch does not share the set's AoP, which no longer
+        # affects Q but does mean the set is not the uniform region it was selected to be.
+        print(f"  {'origin':>12} {'n':>3} {'Q':>7} {'phase':>7} {'dev':>7} {'SNR med':>8} "
+              f"{'max res/RMS':>11} {'r med':>6} {'noise ON / OFF (ev/px/s)':>25}")
+        for i, (patch, patch_metrics) in enumerate(zip(patches, set_metrics)):
+            n_patch = int(np.isfinite(metrics['c1'][i]).sum())
+            print(f"  {str(patch):>12} {n_patch:>3} "
+                  f"{metrics['patch_q'][i]:>7.4f} "
+                  f"{metrics['patch_phase_deg'][i]:>7.2f} "
+                  f"{metrics['patch_phase_deviation_deg'][i]:>+7.2f} "
+                  f"{finite_summary(metrics['snr_single'][i], np.median):>8.1f} "
+                  f"{finite_summary(metrics['closure_residuals_norm'][i], np.max):>11.3g} "
+                  f"{finite_summary(patch_metrics['threshold_ratios'], np.median):>6.3f} "
+                  f"{patch_metrics['on_noise_rate']:>12.4g} / "
+                  f"{patch_metrics['off_noise_rate']:<10.4g}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Reports bias config metrics given an event file.',

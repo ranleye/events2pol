@@ -156,8 +156,8 @@ def record_angle_sweep(config, stage, device, log_path):
     max_duration = config['max_record_duration']
     # Set true angle range such that input range is contained inside, preventing effects due to
     # acceleration (Note that this assumes start_angle > 5.0).
-    real_start = config['start_angle'] - 5.0
-    real_end = config['end_angle'] + 5.0
+    real_start = config['start_angle'] - 10.0
+    real_end = config['end_angle'] + 10.0
 
     # Set HDR50 to start angle, homing beforehand
     stage.set_angle(real_start, precision=True)
@@ -284,7 +284,7 @@ def main(args):
         positions, ts_samples = record_angle_sweep(config, stage, device, rotation_path)     # Returns lists of tuples
         print("Rotation recording complete. Recording noise reference.")
         # Record with no rotation (noise reference, 5 sec)
-        record_events(device, static_path, 5.0)
+        record_events(device, static_path, 8.0)
         print("Noise reference recording complete. Saving additional data.")
 
         np.save(positions_path, np.array(positions))
