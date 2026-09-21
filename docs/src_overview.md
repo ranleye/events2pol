@@ -78,6 +78,16 @@ Only the filenames this script writes are removed.
 `--name` is required. Pressing Q or Escape ends only the recording in progress; the sweep
 continues to the next configuration.
 
+**One device per recording (load-bearing, macOS).** `open_biased_device()` opens a fresh HAL
+device (`initiate_device("")`) for every recording rather than sharing one device across the
+sweep. `EventsIterator.from_device()` may only be constructed once per device for the life of the
+process — a second call on an already-used device segfaults natively inside metavision_hal's live
+decode path (reproduced and confirmed via the macOS crash report's backtrace: a dangling/null
+pointer left behind by the first iterator's torn-down state; `far: 0x8`). Biases do not survive a
+device close/reopen — confirmed to reset to the factory default of 0 — so `open_biased_device()`
+re-applies them immediately after opening, rather than once per configuration as earlier versions
+of this script did.
+
 ### `events2pol/temp_record.py` — Complete
 Single manual recording with bias arguments and a duration argument. Also captures the
 Metavision HAL bias register trace (factory default, current value, difference, valid offset

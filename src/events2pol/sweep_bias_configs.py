@@ -17,6 +17,7 @@ import time
 import threading
 import argparse
 import os
+import gc
 import numpy as np
 import pandas as pd
 
@@ -169,7 +170,7 @@ def record_angle_sweep(config, stage, device, log_path):
 
     max_duration = config['max_record_duration']
     # Set true angle range such that input range is contained inside, preventing effects due to
-    # acceleration (Note that this assumes start_angle > 5.0).
+    # acceleration (Note that this assumes start_angle > 10.0).
     real_start = config['start_angle'] - 10.0
     real_end = config['end_angle'] + 10.0
 
@@ -217,6 +218,25 @@ def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias
     for bias_name, value in biases.items():
         if value is not None:
             i_ll_biases.set(bias_name, value)
+
+def open_biased_device(manual_biases):
+    """
+    Opens a fresh HAL device and applies manual_biases to it.
+
+    Every recording needs its own freshly opened device, for two reasons found by reproducing a
+    segfault this script hit in practice (macOS, confirmed via the crash report's backtrace):
+    `EventsIterator.from_device()` may only be constructed once per device for the life of the
+    process -- a second call on a device already used for a prior recording crashes natively deep
+    inside metavision_hal's live-decode path (a dangling/null-pointer dereference left behind by
+    the first iterator's torn-down state; the SDK's own Python wrapper separately raises "Can not
+    iterate twice over the same EventIterator!" if the *same* iterator object is re-iterated,
+    which is a related but distinct restriction). And biases do not survive a device close/reopen
+    -- they were confirmed to reset to the factory default of 0 -- so they must be re-applied here,
+    immediately after opening, rather than once per configuration.
+    """
+    device = initiate_device("")
+    set_biases(device, **manual_biases)
+    return device
 
 def wait_while_paused(output_dir, poll_interval=2.0):
     """
@@ -274,10 +294,7 @@ def main(args):
     instruments.init_logger("INFO")
     stage = instruments.BSC203_HDR50()
 
-    # HAL Device on live camera
-    device = initiate_device("")
-
-    num_periods = 6
+    num_periods = 5
     # Length of the per-configuration noise reference recording, in seconds. eval_bias_configs
     # discards the first second of it as a recording-start safeguard, so the noise rates are
     # measured over one second less than this.
@@ -300,7 +317,7 @@ def main(args):
     fo_step = 35
 
     hpf_min = 0
-    hpf_max = 120
+    hpf_max = 60
     hpf_step = 60
 
     if (diff_max - diff_min) % diff_step != 0:
@@ -372,14 +389,22 @@ def main(args):
 
             print(f"{progress} -- Setting manual biases: "
                 f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
-            set_biases(device, **manual_biases)     # all biases should be integers
 
-            # Record while rotating
+            # Record while rotating. A freshly opened device is used for each recording (see
+            # open_biased_device()'s docstring for why), so biases are (re-)applied here rather
+            # than once per configuration.
             print(f"Recording for {num_periods} periods.")
+            device = open_biased_device(manual_biases)     # all biases should be integers
             positions, ts_samples = record_angle_sweep(config, stage, device, rotation_path)     # Returns lists of tuples
+            del device
+            gc.collect()
             print("Rotation recording complete. Recording noise reference.")
-            # Record with no rotation (noise reference)
+
+            # Record with no rotation (noise reference), again on its own freshly opened device.
+            device = open_biased_device(manual_biases)
             record_events(device, static_path, static_duration)
+            del device
+            gc.collect()
             print("Noise reference recording complete. Saving additional data.")
 
             np.save(positions_path, np.array(positions))
@@ -402,8 +427,6 @@ def main(args):
         except Exception as exc:
             print(f"Configuration {config_name} failed: {exc!r} --- skipping.")
             continue
-
-    del device
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Script for automatic recording of bias configuration sweep",
