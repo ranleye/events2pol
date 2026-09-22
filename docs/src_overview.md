@@ -112,6 +112,39 @@ Converts trimmed `.raw` recordings to center-cropped `.hdf5` files.
 
 This is the only file in the pipeline that reads `.raw` outside of the recording scripts.
 
+### `events2pol/raw_to_hdf5_sweep.py` — Complete
+Converts a bias sweep's `rotation.raw`/`static.raw` recordings (one pair per configuration
+subdirectory, as written by `sweep_bias_configs.py`) to full-sensor, flat V2E-schema `.hdf5`
+files — `eval_bias_configs.py`'s input format. The `raw_to_cropped_events.py`/`register.py`
+relationship, but for the bias-sweep pipeline instead of training data.
+
+- No spatial crop and no timestamp rebasing, unlike `raw_to_cropped_events.py`:
+  `eval_bias_configs.py`'s patch coordinates are full-sensor, and `convert_positions()`'s EVT3
+  wrap-count recovery depends on the recorded, unshifted timestamp domain (`do_time_shifting=
+  False`), the same one the live recording used. Shares no code with `raw_to_cropped_events.py`
+  or `register.py`.
+- `raw_to_full_hdf5()` reads via `EventsIterator` in `delta_t`-sized slices (default 1s) and
+  writes each slice straight into a resizable, gzip-compressed hdf5 dataset (chunked at
+  `HDF5_CHUNK_ROWS` = ~1M rows), rather than accumulating slices into Python lists and
+  concatenating at the end. An earlier accumulate-then-concatenate version — the same pattern
+  `eval_bias_configs.py`'s own `.raw` reader still uses, safe there because its input is already
+  cropped — held several full-size copies of a full-sensor recording in memory at once; on a
+  ~1.5 billion event recording that exceeded 32 GB and was killed by the OS. Writing incrementally
+  bounds peak memory to one slice regardless of total recording size.
+- Recursively finds every `rotation.raw`/`static.raw` under `--input-dir` (a whole sweep directory
+  or a single configuration subdirectory) and converts each independently: one bad recording, via
+  `main()`'s per-file `try`/`except`, costs only itself.
+- `--overwrite` (off by default) lets a `.hdf5` that already exists next to its source `.raw` be
+  re-converted; otherwise it's skipped, so an interrupted run over a large sweep can be restarted
+  without redoing completed conversions.
+- `--delete-raw` removes the source `.raw` (and its `.raw.tmp_index`, if present) once
+  `verify_hdf5()` confirms the output's event count matches what was written — to reclaim the disk
+  a bias sweep's full-resolution recordings use. Off by default.
+- Because conversion is per-file rather than per-configuration, a sweep can end up with some
+  configurations fully converted, some fully `.raw`, and some mixed (e.g. `rotation.hdf5` next to
+  `static.raw`) at any point mid-run. `eval_bias_configs.py`'s `find_scene_files()`/`load_events()`
+  handle exactly this: `.hdf5` or `.raw` is decided per file, not per scene or per sweep.
+
 ---
 
 ## Ground-truth handling and registration
@@ -208,6 +241,13 @@ Vendored third-party contrast-maximization code (Stoffregen et al.).
 ### `events2pol/eval_bias_configs.py` — WIP
 Evaluates bias sweep recordings and reports per-configuration metrics.
 
+Reads each scene's rotation/static recordings from either format: `.hdf5` (as written by
+`raw_to_hdf5_sweep.py`) or the original `.raw` (as written directly by `sweep_bias_configs.py`).
+Format is resolved per file, not per scene or per sweep, so a sweep `raw_to_hdf5_sweep.py` is
+still converting — even one configuration whose rotation file is `.hdf5` and static file is still
+`.raw` — evaluates correctly as-is. The Metavision SDK is only imported when a `.raw` file is
+actually encountered, so a scene whose files are both already `.hdf5` needs no SDK installed.
+
 Analysis approach: each rotation event is assigned an LP angle by interpolating its timestamp
 against the logged position series, and those angles are histogrammed per 180-degree period.
 Events outside the angle range of interest are excluded by the histogram range, so the
@@ -216,8 +256,11 @@ series.
 
 Before analysis, both recordings are gated on event rate: if any `delta_t`-sized slice exceeds
 `MAX_EVENT_RATE` (100 million events per second), the recording is treated as unusable and its
-bias configuration is skipped. The check runs while the file is read, so a recording that fails
-is rejected before its events are held in memory.
+bias configuration is skipped. For a `.raw` file the check runs while the file is streamed, so a
+recording that fails is rejected before its events are held in memory; a `.hdf5` file has no
+comparable partial-read path (h5py would have to decompress a whole gzip chunk regardless), so
+`load_hdf5_events()` reads the full array first and applies the same per-slice gate, over the same
+absolute-`delta_t`-aligned windows, afterward.
 
 Patches are grouped into named sets. Every patch in a set is meant to see the same polarization
 state, all patches share one size, and sets are evaluated independently of one another. Each
@@ -245,10 +288,13 @@ outstanding: the loop over every bias configuration directory, real patch sets, 
 `--output-dir`.
 
 - `EventRateExceeded`: exception carrying the measured rate and the offending file. Raised by
-  `convert_raw_events()` and caught in `main()`, so the choice to skip or stop belongs to the
-  caller rather than to the reader.
-- `find_scene_files()`: locates the five per-recording files by filename suffix. Raises if any
-  is missing or if a suffix matches more than one file.
+  `load_hdf5_events()` and `load_raw_events()`, and caught in `main()`, so the choice to skip or
+  stop belongs to the caller rather than to the reader.
+- `find_scene_files()`: locates the five per-recording files in a scene directory. `rotation` and
+  `static` each match either a `.hdf5` or a `.raw` suffix; the other three roles match one suffix
+  each. Raises if a role is missing, if a suffix matches more than one file, or if both a `.raw`
+  and a `.hdf5` candidate are present for the same role (ambiguous — which one is current is not
+  decidable from the directory alone).
 - `load_scene_metadata()`: reads start angle and period count from the single-row csv.
 - `convert_positions()`: converts logged host times to the camera's timestamp domain in
   microseconds using the median offset from `ts_samples`, converts raw stepper counts to
@@ -261,8 +307,16 @@ outstanding: the loop over every bias configuration directory, real patch sets, 
   the file, so it is recovered from the rotation recording's first and last timestamps, which the
   function takes as an argument, and subtracted from the converted position times. The two
   recovered counts must agree or the function raises.
-- `convert_raw_events()`: reads a `.raw` file into one concatenated Metavision structured array
-  with fields `t`, `x`, `y`, `p`.
+- `load_hdf5_events()`: reads a flat V2E-schema `.hdf5` file (as written by
+  `raw_to_hdf5_sweep.py`) into a structured array with fields `t`, `x`, `y`, `p` — the same fields
+  `load_raw_events()` produces, so every downstream function needs no change based on format.
+- `load_raw_events()`: reads a `.raw` file, via `EventsIterator` with `do_time_shifting=False`,
+  into one concatenated Metavision structured array with fields `t`, `x`, `y`, `p`. Imports the
+  Metavision SDK locally rather than at module level, so it's only required when a `.raw` file is
+  actually hit.
+- `load_events()`: dispatches to `load_hdf5_events()` or `load_raw_events()` based on the given
+  path's extension. What lets `evaluate_scene()` stay agnostic to which format a given
+  configuration — or even a given file within one configuration — happens to be in.
 - `split_on_off()`: splits an event array by polarity.
 - `patch_mask()`: boolean mask selecting events inside a square patch.
 - `noise_rates()`: per-pixel ON and OFF noise rates from the static recording.
@@ -528,7 +582,7 @@ timestamp, is congruent to `-1` modulo the default `delta_t` of 10000 microsecon
 
 A slice can also be empty, and the final slice of a file may be shorter than `delta_t`. Dividing
 an event count by `delta_t` therefore understates the rate for that last slice, which is why
-`convert_raw_events()`'s rate gate cannot produce a false positive.
+`eval_bias_configs.load_raw_events()`'s rate gate cannot produce a false positive.
 
 ### Event array layout
 
@@ -537,8 +591,12 @@ an event count by `delta_t` therefore understates the rate for that last slice, 
 `1` for ON and `0` for OFF.
 
 The itemsize matters for memory: the 900 million event recording in `data/orig_events/` occupies
-about 14 GB once held as one concatenated array. `convert_raw_events()` builds exactly that, which
-is why its rate gate checks each slice before appending rather than after reading the whole file.
+about 14 GB once held as one concatenated array. `eval_bias_configs.load_raw_events()` builds
+exactly that (safe there because a sweep's rotation/static recordings are much smaller than a
+full scene capture), which is why its rate gate checks each slice before appending rather than
+after reading the whole file. `raw_to_hdf5_sweep.py`'s own `.raw` reader avoids this same
+accumulate-then-concatenate pattern instead, because its input is a full-sensor recording an order
+of magnitude larger — see its entry above.
 
 Sensor geometry from `get_size()` is `(720, 1280)` as `(height, width)`. `raw_to_cropped_events.py`
 center-crops this to `(480, 640)`.

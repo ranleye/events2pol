@@ -1,24 +1,35 @@
 """
 Script for evaluating bias sweep recordings.
 
+Reads rotation/static events from either format: .hdf5 (flat V2E-style schema, full sensor
+resolution, absolute device-clock timestamps -- see raw_to_hdf5_sweep.py, which converts .raw to
+this with no crop and no other loss of information) or the original .raw sweep_bias_configs.py
+records directly. A sweep converted incrementally by raw_to_hdf5_sweep.py can have both formats
+present at once -- even within one configuration, since its rotation and static recordings are
+converted independently -- so format is decided per file, not per scene or per sweep.
+
+The Metavision SDK is only needed, and only imported, when a .raw file is actually encountered
+(see load_raw_events()); a scene whose files are both already .hdf5 needs no SDK installed.
+
 Input:
     - Scene directory containing:
-        - *rotation.raw     --> Full, uncut events file recorded while the stage rotates
-        - *static.raw       --> Events recorded with no rotation, used as a noise reference
-        - *other_data.csv   --> Start angle (deg) and number of 180 deg periods
-        - *positions.npy    --> Array of raw position data (first col. host time, second col.
-                                position)
-        - *ts_samples.npy   --> Array of event timestamps (first col. host time, second col.
-                                timestamps)
+        - *rotation.hdf5 or *rotation.raw  --> Full, uncut events file recorded while the stage
+                                               rotates
+        - *static.hdf5 or *static.raw      --> Events recorded with no rotation, used as a noise
+                                               reference
+        - *other_data.csv                  --> Start angle (deg) and number of 180 deg periods
+        - *positions.npy                   --> Array of raw position data (first col. host time,
+                                               second col. position)
+        - *ts_samples.npy                  --> Array of event timestamps (first col. host time,
+                                               second col. timestamps)
 
 """
-from metavision_core.event_io import EventsIterator
-
 import argparse
 import csv
 import statistics
 from pathlib import Path
 
+import h5py
 import numpy as np
 
 # Microseconds per second. The EVK4 reports event timestamps in microseconds, so this is the
@@ -65,13 +76,16 @@ class EventRateExceeded(Exception):
         super().__init__(f"Event rate exceeds {MAX_EVENT_RATE / 1e6:.0f} MEv/s "
                          f"(measured {rate:.3e} events/s in {self.path.name}).")
 
-# Filename suffix --> key each scene file is looked up by. Exactly one file per suffix is expected.
+# Filename suffix(es) each scene file is looked up by, keyed by role. 'rotation' and 'static'
+# accept either a .hdf5 (converted, by raw_to_hdf5_sweep.py) or a .raw (not yet converted) file --
+# exactly one of the two is expected per role, not both. The other three roles have one suffix
+# each, as before.
 SCENE_FILE_SUFFIXES = {
-    'rotation.raw': 'rotation',
-    'static.raw': 'static',
-    'positions.npy': 'positions',
-    'ts_samples.npy': 'ts_samples',
-    'other_data.csv': 'other_data',
+    'rotation': ('rotation.hdf5', 'rotation.raw'),
+    'static': ('static.hdf5', 'static.raw'),
+    'positions': ('positions.npy',),
+    'ts_samples': ('ts_samples.npy',),
+    'other_data': ('other_data.csv',),
 }
 
 def find_scene_files(scene_dir) -> dict:
@@ -82,21 +96,29 @@ def find_scene_files(scene_dir) -> dict:
         -   scene_dir: Directory holding one bias configuration's recording
 
     Returns:
-        Dict mapping each value in SCENE_FILE_SUFFIXES to that file's Path.
+        Dict mapping each key in SCENE_FILE_SUFFIXES to that file's Path.
 
     Raises:
-        ValueError if any expected file is missing, or if a suffix matches more than one file.
+        ValueError if any expected file is missing, if a suffix matches more than one file, or if
+        both a .raw and a .hdf5 candidate are present for the same role.
     """
     scene_path = Path(scene_dir)
     found = {}
-    for suffix, key in SCENE_FILE_SUFFIXES.items():
-        matches = sorted(scene_path.glob(f'*{suffix}'))
-        if len(matches) > 1:
-            raise ValueError(f"Expected one '*{suffix}' file in {scene_dir}, found {len(matches)}.")
-        if matches:
-            found[key] = matches[0]
+    for key, suffixes in SCENE_FILE_SUFFIXES.items():
+        role_matches = []
+        for suffix in suffixes:
+            matches = sorted(scene_path.glob(f'*{suffix}'))
+            if len(matches) > 1:
+                raise ValueError(f"Expected one '*{suffix}' file in {scene_dir}, found {len(matches)}.")
+            role_matches.extend(matches)
+        if len(role_matches) > 1:
+            raise ValueError(
+                f"Found both {[m.name for m in role_matches]} in {scene_dir} -- expected only one "
+                f"'{key}' file (either .raw or .hdf5, not both).")
+        if role_matches:
+            found[key] = role_matches[0]
 
-    missing = [suffix for suffix, key in SCENE_FILE_SUFFIXES.items() if key not in found]
+    missing = [key for key in SCENE_FILE_SUFFIXES if key not in found]
     if missing:
         raise ValueError(f"Missing expected file(s) in {scene_dir}: {', '.join(missing)}")
 
@@ -208,21 +230,80 @@ def convert_positions(positions: np.ndarray, ts_samples: np.ndarray,
 
     return position_arr
 
-def convert_raw_events(input_raw_path, delta_t: int = DEFAULT_DELTA_T) -> np.ndarray:
+# Structured dtype matching what metavision_core.event_io.EventsIterator used to yield (see
+# "Event array layout" in docs/src_overview.md): x/y uint16, p int16, t int64. Downstream code
+# (patch_mask, split_on_off, convert_positions, ...) indexes events by these field names, so
+# reconstructing this exact layout from the flat hdf5 schema keeps that code unchanged.
+EVENT_DTYPE = np.dtype([('x', np.uint16), ('y', np.uint16), ('p', np.int16), ('t', np.int64)])
+
+def load_hdf5_events(input_hdf5_path, delta_t: int = DEFAULT_DELTA_T) -> np.ndarray:
     """
-    Convert raw events file to numpy array using EventsIterator
-    EVK4 should natively output time-sorted events
+    Reads a flat V2E-schema event .hdf5 file, as written by raw_to_hdf5_sweep.py: single 'events'
+    dataset, shape (N,4) uint32, columns [t_us, x, y, p], full sensor resolution, absolute
+    device-clock timestamps (do_time_shifting=False -- the same convention load_raw_events() uses,
+    so convert_positions()'s EVT3 wrap correction against ts_samples.npy works the same regardless
+    of which format a scene's files are in).
 
     Output:
-        Metavision structured array with fields 't' (microseconds), 'x', 'y', and 'p'
+        Structured array with fields 't', 'x', 'y', 'p' (EVENT_DTYPE) -- the same fields
+        load_raw_events() produces (by field name; the concrete dtype differs), so every
+        downstream function (patch_mask, split_on_off, convert_positions, ...) needs no change.
 
     Raises:
-        EventRateExceeded if any slice's event rate is above MAX_EVENT_RATE.
+        EventRateExceeded if any delta_t-sized time window's event rate is above MAX_EVENT_RATE.
 
     Notes:
-        - Types should be recast before writing to .h5 file
-        - Timestamps should remain unmodified to match format used in positions array
+        - load_raw_events() rejects an oversized recording mid-read, before the full array is ever
+          held in memory, because EventsIterator streams a .raw file in delta_t slices. h5py has
+          no comparable partial-read path for a gzip-compressed dataset without decompressing the
+          whole chunk anyway, so this reads the full array first and applies the same rate gate
+          afterwards, bucketing the (already time-sorted) events into delta_t windows aligned to
+          absolute multiples of delta_t -- matching the alignment EventsIterator's own slicing
+          uses (see "Live iterator slices are aligned to absolute multiples of delta_t" in
+          docs/src_overview.md), so the gate's behavior, including a possibly-short and therefore
+          rate-understating final window, is unchanged.
     """
+    with h5py.File(input_hdf5_path, 'r') as f:
+        raw = f['events'][:]
+
+    t = raw[:, 0].astype(np.int64)
+
+    if len(t) > 0:
+        slice_seconds = delta_t / US_PER_S
+        first_bin_start = (int(t[0]) // delta_t) * delta_t
+        bin_edges = np.arange(first_bin_start, int(t[-1]) + delta_t, delta_t)
+        bin_indices = np.searchsorted(t, bin_edges)
+        rates = np.diff(bin_indices) / slice_seconds
+        if np.any(rates > MAX_EVENT_RATE):
+            raise EventRateExceeded(float(rates.max()), input_hdf5_path)
+
+    events = np.empty(len(t), dtype=EVENT_DTYPE)
+    events['t'] = t
+    events['x'] = raw[:, 1].astype(np.uint16)
+    events['y'] = raw[:, 2].astype(np.uint16)
+    events['p'] = raw[:, 3].astype(np.int16)
+    return events
+
+def load_raw_events(input_raw_path, delta_t: int = DEFAULT_DELTA_T) -> np.ndarray:
+    """
+    Reads a .raw recording directly, for a bias-sweep configuration raw_to_hdf5_sweep.py hasn't
+    converted to .hdf5 yet.
+
+    Imports the Metavision SDK here rather than at module level, so a scene whose files are
+    already both .hdf5 -- the common case once a sweep is fully converted -- needs no SDK
+    installed. See the module docstring.
+
+    Output: EVK4 should natively output time-sorted events; returns a Metavision structured array
+    with fields 't' (microseconds), 'x', 'y', and 'p' -- field-name-compatible with EVENT_DTYPE,
+    which is what every downstream function actually relies on.
+
+    Raises:
+        EventRateExceeded if any slice's event rate is above MAX_EVENT_RATE. Checked per slice,
+        before the full array is built, exactly as load_hdf5_events() aims to reproduce for a
+        converted file (see its docstring) -- a .raw file can still be streamed directly, so no
+        reproduction is needed here.
+    """
+    from metavision_core.event_io import EventsIterator
 
     mv_iterator = EventsIterator(input_path=str(input_raw_path), delta_t=delta_t,
                                  do_time_shifting=False)
@@ -233,17 +314,28 @@ def convert_raw_events(input_raw_path, delta_t: int = DEFAULT_DELTA_T) -> np.nda
     for evs in mv_iterator:
         if len(evs) == 0:
             continue
-        # Checked per slice, before the full array is built: a recording this noisy may be too
-        # large to hold in memory. The final slice may be shorter than delta_t, which can only
-        # understate its rate, so this cannot raise on a recording that is actually within range.
+        # The final slice may be shorter than delta_t, which can only understate its rate, so this
+        # cannot raise on a recording that is actually within range.
         rate = len(evs) / slice_seconds
         if rate > MAX_EVENT_RATE:
             raise EventRateExceeded(rate, input_raw_path)
         chunks.append(evs)
 
-    events = np.concatenate(chunks, axis=0)
+    return np.concatenate(chunks, axis=0)
 
-    return events
+def load_events(path, delta_t: int = DEFAULT_DELTA_T) -> np.ndarray:
+    """
+    Reads one recording's events, dispatching on file extension: '.hdf5' via load_hdf5_events(),
+    '.raw' via load_raw_events(). find_scene_files() resolves 'rotation'/'static' to whichever of
+    the two is present, so this is what lets evaluate_scene() stay agnostic to which format a
+    given configuration -- or even a given file within one configuration -- happens to be in.
+    """
+    path = Path(path)
+    if path.suffix == '.hdf5':
+        return load_hdf5_events(path, delta_t=delta_t)
+    if path.suffix == '.raw':
+        return load_raw_events(path, delta_t=delta_t)
+    raise ValueError(f"Unrecognized event file extension: '{path}'")
 
 def split_on_off(events):
     """
@@ -617,9 +709,10 @@ def evaluate_scene(scene_dir, patch_sets: dict, patch_size: int, num_bins: int,
     start_angle, num_periods = load_scene_metadata(scene_files['other_data'])
 
     # Load events. Done before the position pre-processing below so that a recording whose event
-    # rate disqualifies it is rejected without any of that work being spent on it first.
-    rotation_events = convert_raw_events(scene_files['rotation'], delta_t=delta_t)
-    static_events = convert_raw_events(scene_files['static'], delta_t=delta_t)
+    # rate disqualifies it is rejected without any of that work being spent on it first. Each file
+    # may independently be .hdf5 or .raw -- see load_events().
+    rotation_events = load_events(scene_files['rotation'], delta_t=delta_t)
+    static_events = load_events(scene_files['static'], delta_t=delta_t)
 
     # Trim events as a safeguard against any artifacts due to recording start
     static_events = static_events[static_events['t'] >= static_events['t'][0] + US_PER_S]
@@ -876,8 +969,9 @@ if __name__ == "__main__":
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
         '-i', '--input', required=True,
-                        help="Scene-specific input directory. Should include two .raw, one .csv," \
-                        "and two .npy files.")
+                        help="Scene-specific input directory. Should include two event files " \
+                        "(rotation/static, each either .hdf5 or .raw), one .csv, and two .npy " \
+                        "files.")
     parser.add_argument(
         '-o', '--output-dir', required=True,
                         help="Output directory for results.")
