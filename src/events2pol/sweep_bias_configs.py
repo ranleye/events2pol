@@ -16,6 +16,7 @@ from bsl_universal import instruments
 import time
 import threading
 import argparse
+import itertools
 import os
 import gc
 import numpy as np
@@ -298,7 +299,7 @@ def main(args):
     # Length of the per-configuration noise reference recording, in seconds. eval_bias_configs
     # discards the first second of it as a recording-start safeguard, so the noise rates are
     # measured over one second less than this.
-    static_duration = 8.0
+    static_duration = 5.0
 
     # Set recording configuration
     config = {}
@@ -308,9 +309,10 @@ def main(args):
     config['max_record_duration'] = 120.0        # Make sure this makes sense given num_periods
 
     # Set bias ranges
-    diff_max = -15
-    diff_min = -35
-    diff_step = 10
+    diff_vals = [-30, -20, -10]
+    # Excludes configurations that pair the two extremes (diff_off, diff_on) = (-30, -10) or
+    # (-10, -30), since a 20-apart diff_off/diff_on combination is not of interest for this sweep.
+    max_diff_spread = 20
 
     fo_min = -35
     fo_max = 35
@@ -320,26 +322,23 @@ def main(args):
     hpf_max = 60
     hpf_step = 60
 
-    if (diff_max - diff_min) % diff_step != 0:
-        raise ValueError("DIFF bias range must be divisible by diff_step.")
     if (fo_max - fo_min) % fo_step != 0:
         raise ValueError("FO bias range must be divisible by fo_step.")
     if (hpf_max - hpf_min) % hpf_step != 0:
         raise ValueError("HPF bias range must be divisible by hpf_step.")
 
-    diff_range = np.arange(diff_min, diff_max + diff_step, diff_step)
     fo_range = np.arange(fo_min, fo_max + fo_step, fo_step)
     hpf_range = np.arange(hpf_min, hpf_max + hpf_step, hpf_step)
 
-    # diff_range = np.linspace(diff_min, diff_max, np.abs(diff_max - diff_min) // diff_step, dtype=int)
-    # fo_range = np.linspace(fo_min, fo_max, np.abs(fo_max - fo_min) // fo_step, dtype=int)
-    # hpf_range = np.linspace(hpf_min, hpf_max, np.abs(hpf_max - hpf_min) // hpf_step, dtype=int)
-
-    diff_off_vals, diff_on_vals, fo_vals, hpf_vals = np.meshgrid(diff_range, diff_range, fo_range, hpf_range, indexing='ij')
-
-    # Materialized so the sweep's length is known up front, for the progress counter below.
-    sweep_configs = list(zip(diff_off_vals.ravel().tolist(), diff_on_vals.ravel().tolist(),
-                             fo_vals.ravel().tolist(), hpf_vals.ravel().tolist()))
+    # itertools.product rather than np.meshgrid, since diff_off/diff_on need a pairwise exclusion
+    # meshgrid can't express -- filtered directly on the cross product instead of building the
+    # full grid and discarding entries after.
+    sweep_configs = [
+        (diff_off, diff_on, fo, hpf)
+        for diff_off, diff_on, fo, hpf in itertools.product(
+            diff_vals, diff_vals, fo_range.tolist(), hpf_range.tolist())
+        if abs(diff_off - diff_on) < max_diff_spread
+    ]
 
     # Created here rather than only as a side effect of the first configuration's makedirs, so
     # that the PAUSE file has somewhere to go before the sweep reaches that point.
