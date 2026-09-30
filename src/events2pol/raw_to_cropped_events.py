@@ -1,7 +1,7 @@
 """
 Converts trimmed Prophesee .raw event recordings directly to center-cropped, flat V2E-schema
 .hdf5 files -- the only step in the events2pol pipeline that depends on the Metavision SDK
-(reads .raw via metavision_core.event_io.EventsIterator, same as record_sweep.py). Must be run
+(reads .raw via metavision_core.event_io.EventsIterator). Must be run
 from .venv-metavision with openeb-5.3.0/build/utils/scripts/setup_env.sh sourced.
 
 This replaces the old two-step manual process (convert_to_h5.sh -> metavision_file_to_hdf5,
@@ -12,7 +12,7 @@ because the output uses plain gzip compression.
 
 Input:
     - input_dir: Trimmed .raw files (e.g. data/orig_events/*_trimmed.raw, produced by
-      record_sweep.py's trim_raw_recording()). Untrimmed originals are ignored, matching
+      an earlier version of record_sweep.py). Untrimmed originals are ignored, matching
       register.py's group_scene_variants() convention.
 Output:
     - output_dir: Center-cropped .hdf5 files in the flat V2E schema PolarizationEventDataset
@@ -39,8 +39,8 @@ def crop_raw_to_target(input_raw_path, target_hw=TARGET_HW, delta_t=1_000_000):
     Center-crops a trimmed .raw recording's (x, y) coordinates to target_hw, reading it via
     EventsIterator in delta_t-sized slices to keep memory bounded on large recordings.
 
-    do_time_shifting=True (unlike record_sweep.py's other EventsIterator call sites, which need
-    False to preserve absolute device-clock timestamps for host-time correlation): this function
+    do_time_shifting=True (unlike EventsIterator call sites that need False to preserve absolute
+    device-clock timestamps for host-time correlation): this function
     rebases t to 0 at the end regardless, so time-shifting sidesteps the documented "empty
     leading slices" gotcha (see CLAUDE.md) instead of having to special-case it.
 

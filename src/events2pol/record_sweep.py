@@ -1,413 +1,77 @@
-# Copyright (c) Prophesee S.A.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
-# Unless required by applicable law or agreed to in writing, software distributed under the License is distributed
-# on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and limitations under the License.
-
-# Modified by Ethan Ran
-
 """
-[Desc. here]
+Script for recording events while the polarizer rotates through a single 180 degree period.
+
+The recording uses one fixed bias configuration (BIASES) and the same start angle as
+sweep_bias_configs.py. Outputs go to their own directory, ORIG_EVENTS_ROOT/<name>, with the same
+layout as one sweep_bias_configs.py configuration directory minus static.raw: rotation.raw,
+positions.npy, ts_samples.npy, and other_data.csv.
+
 Note: Ensure that EVS focus is calibrated before running.
 """
-from metavision_core.event_io.raw_reader import initiate_device
-from metavision_core.event_io import EventsIterator
-from metavision_sdk_core import PeriodicFrameGenerationAlgorithm, ColorPalette
-from metavision_sdk_ui import EventLoop, BaseWindow, MTWindow, UIAction, UIKeyEvent
 from bsl_universal import instruments
-from metavision_sdk_stream import RAWEvt2EventFileWriter
 
-
-import time
-import threading
-import logging
 import argparse
+import gc
 import os
-import statistics
-import numpy as np
-import matplotlib.pyplot as plt
 
-def parse_args():
-    """Parse command line arguments."""
-    parser = argparse.ArgumentParser(description='Metavision RAW file Recorder.',
-                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument(
-        '-o', '--output-dir', default="", help="Directory where to create RAW file with recorded event data")
-    parser.add_argument(
-        '-n', '--name', default="", help="Scene name")
-    parser.add_argument(
-        '--bias-file', default="", help="Path to a .bias file to load onto the camera before recording")
-    parser.add_argument(
-        '--bias-diff-off', type=int, default=None, help="Manually set bias_diff_off (applied after --bias-file, if both given)")
-    parser.add_argument(
-        '--bias-diff-on', type=int, default=None, help="Manually set bias_diff_on (applied after --bias-file, if both given)")
-    parser.add_argument(
-        '--bias-fo', type=int, default=None, help="Manually set bias_fo (applied after --bias-file, if both given)")
-    parser.add_argument(
-        '--bias-hpf', type=int, default=None, help="Manually set bias_hpf (applied after --bias-file, if both given)")
-    args = parser.parse_args()
-    return args
+from events2pol.sweep_bias_configs import (
+    START_ANGLE, record_angle_sweep, open_biased_device, save_recording_data)
 
-def record_events(device, log_path, recording_started, ts_samples):
-    """
-    ts_samples: list to which (host_time, last_event_ts_us) pairs are appended throughout the
-    recording. Used afterwards to correlate wall-clock time (from monitor_motion) to the event
-    camera's own timestamp domain. Only read by the caller after this thread has been joined.
-    """
-    try:
-        if device.get_i_events_stream():
-            print(f'Recording to {log_path}')
-            device.get_i_events_stream().log_raw_data(log_path)
+# Recordings are kept on the external HDD, one directory per recording.
+ORIG_EVENTS_ROOT = "I:/events2pol_data/orig_events"
 
-        # Events iterator on Device
-        mv_iterator = EventsIterator.from_device(device=device)
-        height, width = mv_iterator.get_size()  # Camera Geometry
+# Top-ranked configuration of the scene_b3 bias screening (E6 in docs/experiments.md).
+BIASES = {
+    "bias_diff_off": -10,
+    "bias_diff_on": -10,
+    "bias_fo": -35,
+    "bias_hpf": 0,
+}
 
-        # Window - Graphical User Interface
-        with MTWindow(title="Metavision Events Viewer", width=width, height=height,
-                    mode=BaseWindow.RenderMode.BGR) as window:
-            def keyboard_cb(key, scancode, action, mods):
-                if key == UIKeyEvent.KEY_ESCAPE or key == UIKeyEvent.KEY_Q:
-                    window.set_close_flag()
+# Safety timeout for the recording, in seconds. One padded period (200 deg) takes about 10 s, and
+# the recording normally stops as soon as the stage does.
+MAX_RECORD_DURATION = 30.0
 
-            window.set_keyboard_callback(keyboard_cb)
+def main(args):
+    # Checked before any hardware is touched, so a missing HDD or a name collision fails at once.
+    if not os.path.isdir(ORIG_EVENTS_ROOT):
+        raise FileNotFoundError(f"'{ORIG_EVENTS_ROOT}' not found. Is the HDD connected?")
+    recording_dir = os.path.join(ORIG_EVENTS_ROOT, args.name)
+    if os.path.exists(recording_dir):
+        raise FileExistsError(f"'{recording_dir}' already exists. Choose another name.")
+    os.makedirs(recording_dir)
 
-            # Event Frame Generator
-            event_frame_gen = PeriodicFrameGenerationAlgorithm(sensor_width=width, sensor_height=height, fps=25,
-                                                            palette=ColorPalette.Dark)
-
-            def on_cd_frame_cb(ts, cd_frame):
-                window.show_async(cd_frame)
-
-            event_frame_gen.set_output_callback(on_cd_frame_cb)
-
-            recording_started.set()
-
-            # Process events
-            for evs in mv_iterator:
-                # Dispatch system events to the window
-                EventLoop.poll_and_dispatch()
-                event_frame_gen.process_events(evs)
-
-                if len(evs) > 0:
-                    ts_samples.append((time.time(), evs['t'][-1]))
-
-                if window.should_close():
-                    # Stop the recording
-                    device.get_i_events_stream().stop_log_raw_data()
-                    break
-    finally:
-        # Regardless of whether exception occurred, set event so that angle_sweep resumes
-        recording_started.set()
-
-def angle_sweep(stage, dest_angle, recording_started):
-    """
-    Assumes stage has already been homed and is positioned at correct starting angle.
-
-    Input:
-        dest_angle - Destination angle (in deg)
-    """
-    recording_started.wait()
-    stage.set_angle(dest_angle)
-    return
-
-def monitor_motion(stage, motion_bounds, recording_started, poll_interval=0.015, debounce=2, max_wait_s=30.0):
-    """
-    Polls the stage's live status flags to timestamp (in host wall-clock time) exactly when
-    physical motion starts and stops, independent of set_angle()'s own ~300-700ms polling slop.
-
-    Safe to run concurrently with angle_sweep()'s blocking set_angle() call: bsl_universal's
-    underlying driver refreshes stage.status from its own background thread with no locking
-    around it, and this function only ever reads that dict, never writes to the serial port.
-
-    Note: a more precise (hardware-timestamped) alternative exists if ever needed: the stage
-    driver supports stage.set_trigger(output_mode="in_motion"/"motion_complete", ...) to emit a
-    real TTL signal on motion status, and initiate_device(..., use_external_triggers=[...]) can
-    enable the camera's I_TriggerIn facility to capture that signal as an EventExtTrigger in the
-    exact same hardware clock as the CD events. Not used here since it requires physically wiring
-    the stage's trigger output into the camera's trigger input.
-
-    motion_bounds: dict to be filled with 'start' and 'stop' (host time.time() values). Only read
-    by the caller after this thread has been joined.
-    """
-    recording_started.wait()
-
-    def is_moving():
-        return bool(stage.status['moving_forward'] or stage.status['moving_reverse'])
-
-    # Wait for motion to start
-    t_wait_start = time.time()
-    consecutive = 0
-    while consecutive < debounce:
-        if time.time() - t_wait_start > max_wait_s:
-            print("monitor_motion: timed out waiting for stage to start moving")
-            motion_bounds['start'] = time.time()
-            motion_bounds['stop'] = time.time()
-            return
-        consecutive = consecutive + 1 if is_moving() else 0
-        time.sleep(poll_interval)
-    motion_bounds['start'] = time.time()
-
-    # Wait for motion to stop
-    t_wait_start = time.time()
-    consecutive = 0
-    while consecutive < debounce:
-        if time.time() - t_wait_start > max_wait_s:
-            print("monitor_motion: timed out waiting for stage to stop moving")
-            motion_bounds['stop'] = time.time()
-            return
-        consecutive = consecutive + 1 if not is_moving() else 0
-        time.sleep(poll_interval)
-    motion_bounds['stop'] = time.time()
-    return
-
-def plot_event_rate(full_raw_path, delta_t=100000, t0=None):
-    """
-    t0: reference timestamp (in the raw file's own, unshifted microsecond domain) treated as
-    time zero for the plot's x-axis. Defaults to the timestamp of the first event in the file.
-    Pass the same absolute start_ts used for trim_raw_recording() to compare a full and a
-    trimmed recording on the same time axis.
-    """
-    event_rates = []
-    first_of_first_ts = None
-    first_of_last_ts = None
-
-    for ev in EventsIterator(input_path=full_raw_path, delta_t=delta_t, do_time_shifting=False):
-        rate = ev.size / (delta_t * 1e-6)
-        event_rates.append(rate)
-
-        if ev.size == 0:
-            continue  # empty slice: no timestamps to read
-
-        # Track first timestamps of first and last (non-empty) event slices
-        if first_of_first_ts is None:
-            first_of_first_ts = ev['t'][0]
-        first_of_last_ts = ev['t'][0]
-
-    if first_of_first_ts is None or first_of_last_ts is None:
-        print(f"-- plot_event_rate: '{full_raw_path}' contains no events, nothing to plot --")
-        return None, None
-
-    print(f"-- {full_raw_path}: events span [{first_of_first_ts}, {first_of_last_ts}] us --")
-
-    if t0 is None:
-        t0 = first_of_first_ts
-
-    event_rate_arr = np.array(event_rates)
-    # len(event_rates) covers every slice (including empty ones); first/last_ts only reflect
-    # non-empty slices, but linspace-ing across the full slice count keeps it aligned with x.
-    x = np.linspace(first_of_first_ts, first_of_last_ts, len(event_rates))
-    x = (x - t0) * 1e-6  # relative time, in seconds, from t0
-
-    fig, ax = plt.subplots()
-    ax.plot(x, event_rate_arr)
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Event rate (events/s)")
-    ax.set_title("Event Rate over Time")
-    ax.grid(True)
-
-    return fig, ax
-
-def trim_raw_recording(full_raw_path, trimmed_raw_path, start_ts, end_ts, delta_t=100000):
-    """
-    start_ts, end_ts: trim window in microseconds, in the raw file's own unshifted timestamp
-    domain (i.e. the same absolute device-clock microseconds seen live during recording, not
-    rebased to the file's first event).
-
-    Returns the number of events written to trimmed_raw_path.
-    """
-    # EventsIterator requires start_ts to be an exact multiple of delta_t in "delta_t" mode;
-    # round down so we don't lose any of the requested window.
-    start_ts = int(start_ts // delta_t) * delta_t
-
-    # do_time_shifting=False: keep the file's raw device-clock timestamps as-is, matching the
-    # absolute timestamps start_ts/end_ts were computed in (see main()'s offset computation).
-    print(f"-- trim_raw_recording: requested window [{start_ts}, {end_ts}] us --")
-
-    mv_iterator = EventsIterator(input_path=full_raw_path, delta_t=delta_t, do_time_shifting=False,
-                                 start_ts=start_ts, max_duration=end_ts - start_ts)
-    height, width = mv_iterator.get_size()
-    writer = RAWEvt2EventFileWriter(width, height, trimmed_raw_path)
-
-    n_events = 0
-    first_ts, last_ts = None, None
-    for evs in mv_iterator:
-        writer.add_cd_events(evs)
-        if len(evs) > 0:
-            n_events += len(evs)
-            if first_ts is None:
-                first_ts = evs['t'][0]
-            last_ts = evs['t'][-1]
-
-    writer.flush()
-    writer.close()
-
-    if n_events == 0:
-        print(f"-- trim_raw_recording: WARNING - no events found in requested window "
-              f"[{start_ts}, {end_ts}] us; '{trimmed_raw_path}' is empty. The full recording may "
-              f"not cover this range (e.g. it may have been stopped before the stage finished moving). --")
-    else:
-        print(f"-- trim_raw_recording: wrote {n_events} events, spanning [{first_ts}, {last_ts}] us --")
-
-    return n_events
-
-def load_bias_file(device, bias_file_path):
-    """
-    Parses a Prophesee .bias file (lines of the form '<value> % <bias_name>', with optional
-    '%'-prefixed header lines) and applies each entry through the device's I_LL_Biases facility.
-
-    This mirrors the format read by HAL's own I_LL_Biases::load_from_file
-    (hal/cpp/src/facilities/i_ll_biases.cpp), which is not exposed through the Python bindings
-    (only set/get/get_all_biases/get_bias_info are bound), hence reimplementing the parsing here.
-    """
-    if not bias_file_path.lower().endswith(".bias"):
-        raise ValueError(f"Expected a '.bias' file, got '{bias_file_path}'")
-
-    i_ll_biases = device.get_i_ll_biases()
-    if i_ll_biases is None:
-        raise RuntimeError("Device does not expose an I_LL_Biases facility")
-
-    with open(bias_file_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("%"):
-                continue  # skip header/comment lines
-
-            value_str, sep, bias_name = line.partition("%")
-            value_str = value_str.strip()
-            bias_name = bias_name.strip()
-            if not sep or not value_str or not bias_name:
-                raise ValueError(f"Malformed line in bias file '{bias_file_path}': '{line}'")
-
-            value = int(value_str, 16) if value_str.lower().startswith("0x") else int(value_str)
-
-            bias_info = i_ll_biases.get_bias_info(bias_name)
-            if not bias_info.is_modifiable():
-                continue
-            i_ll_biases.set(bias_name, value)
-
-def set_biases(device, bias_diff_off=None, bias_diff_on=None, bias_fo=None, bias_hpf=None):
-    """Manually sets any of the given bias values (skips any left as None)."""
-    i_ll_biases = device.get_i_ll_biases()
-    if i_ll_biases is None:
-        raise RuntimeError("Device does not expose an I_LL_Biases facility")
-
-    biases = {
-        "bias_diff_off": bias_diff_off,
-        "bias_diff_on": bias_diff_on,
-        "bias_fo": bias_fo,
-        "bias_hpf": bias_hpf,
+    # record_angle_sweep() pads [start_angle, end_angle] by 10 deg on both sides.
+    config = {
+        'start_angle': START_ANGLE,
+        'end_angle': START_ANGLE + 180.0,
+        'max_record_duration': MAX_RECORD_DURATION,
     }
-    for bias_name, value in biases.items():
-        if value is not None:
-            i_ll_biases.set(bias_name, value)
 
-def main():
-    """ Main """
-    args = parse_args()
-
-    # Device initialization
     instruments.init_logger("INFO")
     stage = instruments.BSC203_HDR50()
 
-    # HAL Device on live camera
-    device = initiate_device("")
+    print(f"-- Recording one period to {recording_dir} with biases {BIASES} --")
+    device = open_biased_device(BIASES)
+    positions, ts_samples = record_angle_sweep(
+        config, stage, device, os.path.join(recording_dir, 'rotation.raw'))
+    del device
+    gc.collect()
 
-    # Set EVS bias parameters: load a .bias file and/or apply manual overrides (overrides are
-    # applied after the file, so they take precedence if both are given)
-    if args.bias_file:
-        print(f"-- Loading biases from {args.bias_file} --")
-        load_bias_file(device, args.bias_file)
-
-    manual_biases = {
-        "bias_diff_off": args.bias_diff_off,
-        "bias_diff_on": args.bias_diff_on,
-        "bias_fo": args.bias_fo,
-        "bias_hpf": args.bias_hpf,
+    other_data = {
+        'start_angle': START_ANGLE,
+        'num_periods': 1,
+        **BIASES,
     }
-    if any(value is not None for value in manual_biases.values()):
-        print(f"-- Setting manual biases: "
-              f"{ {k: v for k, v in manual_biases.items() if v is not None} } --")
-        set_biases(device, **manual_biases)
-
-    time.sleep(1)
-    stage.set_angle(51.33)
-    
-    threads = []
-    recording_started = threading.Event()
-    ts_samples = []       # (host_time, last_event_ts_us) pairs, filled in by record_events
-    motion_bounds = {}    # 'start'/'stop' host_time values, filled in by monitor_motion
-
-    log_path = f"{args.name}_" + time.strftime("%y%m%d_%H%M%S", time.localtime()) + ".raw"
-    if args.output_dir != "":
-        log_path = os.path.join(args.output_dir, log_path)
-
-    # record_events() creates the GUI window (MTWindow/GLFW), which on macOS must run on the
-    # process's actual main thread -- Cocoa/AppKit hard-crashes ("NSUpdateCycleInitialize()
-    # is called off the main thread") if it's touched from any other thread. So it's called
-    # directly below rather than spawned as a background thread. angle_sweep/monitor_motion
-    # don't touch any GUI API, so they can stay as background threads.
-    t1 = threading.Thread(target=angle_sweep, args=(stage, 231.33, recording_started))
-    threads.append(t1)
-    t2 = threading.Thread(target=monitor_motion, args=(stage, motion_bounds, recording_started))
-    threads.append(t2)
-
-    for t in threads:
-        t.start()
-
-    record_events(device, log_path, recording_started, ts_samples)
-
-    for t in threads:
-        t.join()
-
+    save_recording_data(recording_dir, positions, ts_samples, other_data)
     print("-- Recording complete --")
 
-    # Correlate monitor_motion's wall-clock motion start/stop times to the event camera's own
-    # (unshifted) timestamp domain, using the (host_time, event_ts) samples gathered during
-    # recording. The offset should be ~constant modulo USB/host jitter, so take the median
-    # across all samples rather than relying on a single nearest-neighbor lookup.
-    trimmed_path = None
-    start_ts = None
-    if 'start' in motion_bounds and 'stop' in motion_bounds and len(ts_samples) > 0:
-        offset = statistics.median(host_t - event_ts * 1e-6 for host_t, event_ts in ts_samples)
-        start_ts = (motion_bounds['start'] - offset) * 1e6
-        end_ts = (motion_bounds['stop'] - offset) * 1e6
-        print(f"-- Motion detected from t={motion_bounds['start']:.3f}s to t={motion_bounds['stop']:.3f}s "
-              f"(host clock), offset={offset:.3f}s --")
-        print(f"-- Corresponding event timestamps: start_ts={start_ts:.0f}us, end_ts={end_ts:.0f}us --")
-
-        trimmed_path = os.path.splitext(log_path)[0] + "_trimmed.raw"
-        print(f"-- Trimming recording to {trimmed_path} --")
-        n_trimmed_events = trim_raw_recording(log_path, trimmed_path, start_ts, end_ts)
-
-        # Only the trimmed file is meant to be kept -- remove the full recording now that its
-        # events have been carried over. If trimming came up empty (e.g. the motion window
-        # missed the actual recording), keep the full file instead so the capture isn't lost.
-        if n_trimmed_events > 0:
-            os.remove(log_path)
-            print(f"-- Removed full recording {log_path} (trimmed file retained) --")
-        else:
-            print(f"-- Keeping full recording {log_path}: trimmed file has no events --")
-    else:
-        print("-- Could not determine motion window (no samples collected); skipping trim --")
-
-    # Plot event rate: full recording, and trimmed window (if available) for comparison
-    # print("-- Plotting event rate --")
-    # plot_event_rate(log_path)
-    # if trimmed_path is not None:
-    #     plot_event_rate(trimmed_path, t0=start_ts)
-    # plt.show()
-
-    del device
-
-
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Records events over one polarizer period.",
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument(
+        '-n', '--name', required=True,
+        help=f"Scene name. The recording is saved to {ORIG_EVENTS_ROOT}/<name>.")
 
-
-
-
-
+    args = parser.parse_args()
+    main(args)

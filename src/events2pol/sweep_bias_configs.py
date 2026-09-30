@@ -26,6 +26,10 @@ import pandas as pd
 # boundary; deleting it resumes. See wait_while_paused().
 PAUSE_FILENAME = 'PAUSE'
 
+# LP angle (deg) at the start of the first recorded period. Does not have to be exact:
+# record_angle_sweep() pads the range by 10 deg on both sides. Also used by record_sweep.py.
+START_ANGLE = 51.15
+
 # Files a single configuration's directory holds. Used to clear a previous interrupted attempt
 # before re-recording. The .tmp_index entries are written by the Metavision SDK alongside each
 # .raw when it is read back, not by this script.
@@ -290,6 +294,17 @@ def clear_stale_outputs(config_dir):
         if os.path.exists(path):
             os.remove(path)
 
+def save_recording_data(config_dir, positions, ts_samples, other_data: dict):
+    """
+    Saves the non-event outputs of a rotation recording into config_dir: positions.npy,
+    ts_samples.npy, and other_data.csv (a single row holding other_data).
+
+    other_data.csv is written last because it is the completion marker (see COMPLETION_MARKER).
+    """
+    np.save(os.path.join(config_dir, 'positions.npy'), np.array(positions))
+    np.save(os.path.join(config_dir, 'ts_samples.npy'), np.array(ts_samples))
+    pd.DataFrame([other_data]).to_csv(os.path.join(config_dir, COMPLETION_MARKER), index=False)
+
 def main(args):
     # Device initialization
     instruments.init_logger("INFO")
@@ -304,7 +319,7 @@ def main(args):
     # Set recording configuration
     config = {}
     config['scene_name'] = args.name
-    config['start_angle'] = 51.15       # Does not have to be exact -- record_angle_sweep pads this range
+    config['start_angle'] = START_ANGLE
     config['end_angle'] = config['start_angle'] + (180.0 * num_periods)
     config['max_record_duration'] = 120.0        # Make sure this makes sense given num_periods
 
@@ -365,9 +380,6 @@ def main(args):
         config_dir = os.path.join(args.output_dir, config_name)
         rotation_path = os.path.join(config_dir, 'rotation.raw')
         static_path = os.path.join(config_dir, 'static.raw')
-        positions_path = os.path.join(config_dir, 'positions.npy')
-        ts_samples_path = os.path.join(config_dir, 'ts_samples.npy')
-        csv_path = os.path.join(config_dir, 'other_data.csv')
 
         progress = f"[{config_index}/{len(sweep_configs)}]"
 
@@ -406,19 +418,15 @@ def main(args):
             gc.collect()
             print("Noise reference recording complete. Saving additional data.")
 
-            np.save(positions_path, np.array(positions))
-            np.save(ts_samples_path, np.array(ts_samples))
-
-            # Save csv containing start_angle, num_periods, and the biases this recording used.
-            # The biases are already in the directory name; they are repeated here so that a
+            # The csv holds start_angle, num_periods, and the biases this recording used. The
+            # biases are already in the directory name; they are repeated here so that a
             # configuration can be read back without parsing a path.
             other_data = {
                 'start_angle': config['start_angle'],
                 'num_periods': num_periods,
                 **manual_biases,
             }
-            df = pd.DataFrame([other_data])
-            df.to_csv(csv_path, index=False)
+            save_recording_data(config_dir, positions, ts_samples, other_data)
             print("Results saved.")
         except KeyboardInterrupt:
             # Ctrl-C should end the whole sweep, not advance to the next configuration.

@@ -15,27 +15,24 @@ Background on the methods referenced here is in [further_reading.md](further_rea
 These require the Metavision SDK, an EVK4 camera, and a Thorlabs BSC203 controller driving an
 HDR50 rotation stage (via `bsl_universal`).
 
-### `events2pol/record_sweep.py` — WIP
-Records one event sweep for a single bias configuration.
+### `events2pol/record_sweep.py` — WIP (not yet run on hardware)
+Records events while the polarizer rotates through one 180-degree period, with one fixed bias
+configuration.
 
-- Applies biases from a `.bias` file and/or individual `--bias-*` arguments before recording.
-- Runs the recording, the stage rotation, and a stage-status poller on separate threads.
-  `monitor_motion()` timestamps when physical rotation starts and stops.
-- Collects `(host_time, last_event_timestamp)` samples during the recording so host wall-clock
-  time can be mapped onto the camera's timestamp domain.
-- `trim_raw_recording()` writes a second `.raw` file containing only the events between the
-  motion start and stop timestamps.
-- `plot_event_rate()` produces an event-rate-over-time plot for the recording.
-
-The module docstring is a `[Desc. here]` placeholder.
-
-`main()` derives the trim window from the median host-to-event offset over `ts_samples`, which is
-in the live decoder's clock, and `trim_raw_recording()` reads the file with
-`do_time_shifting=False`, which is the fresh decoder's clock. The two differ by a whole number of
-EVT3 timestamp wraps (see **EVK4 Notes**), so any recording where the device streamed for more
-than one wrap period before logging began will seek past the end of the file and trim nothing.
-`main()` keeps the untrimmed file when the trim returns no events, so the capture itself is not
-lost. The same correction that `eval_bias_configs.convert_positions()` applies would fix this.
+- Biases are the module constant `BIASES`, -10/-10/-35/0 (OFF/ON/FO/HPF), the top-ranked
+  configuration of E6 in [experiments.md](experiments.md). There are no bias arguments.
+- The period starts at `sweep_bias_configs.START_ANGLE`. Recording, stage motion, and position
+  logging are done by `sweep_bias_configs.record_angle_sweep()`, which pads the range by 10
+  degrees on both sides, on a device from `sweep_bias_configs.open_biased_device()`.
+- Output goes to `I:/events2pol_data/orig_events/<name>` (`ORIG_EVENTS_ROOT`), with `--name`
+  required. The script raises `FileNotFoundError` if `ORIG_EVENTS_ROOT` does not exist and
+  `FileExistsError` if the `<name>` directory already exists, both before the stage or camera is
+  opened. A directory left by a failed recording has to be deleted by hand before the name can be
+  reused.
+- The directory holds `rotation.raw`, `positions.npy`, `ts_samples.npy`, and `other_data.csv`
+  (`num_periods = 1`), written by `sweep_bias_configs.save_recording_data()`. This is a sweep
+  configuration directory without `static.raw`, so `eval_bias_configs.py` cannot process it.
+- `MAX_RECORD_DURATION` (30 s) is only a safety timeout; the recording stops when the stage stops.
 
 ### `events2pol/sweep_bias_configs.py` — Complete
 Records a grid of bias configurations in one run.
@@ -52,6 +49,9 @@ Records a grid of bias configurations in one run.
   number of periods, and the four bias values).
 - The bias values appear both in the directory name and in the csv, so a configuration can be
   identified without parsing a path.
+- The start angle is the module constant `START_ANGLE` (51.15 degrees). `save_recording_data()`
+  writes `positions.npy`, `ts_samples.npy`, and then `other_data.csv`. Both are also used by
+  `record_sweep.py`.
 - Each configuration's recording and saving is wrapped so that a failure skips only that
   configuration. `KeyboardInterrupt` is re-raised, so Ctrl-C ends the whole sweep.
 - Progress is printed as `[n/total]` per configuration.
@@ -668,10 +668,6 @@ exist to make the directories importable packages.
 
 Remaining work and known obstacles. Items are derived from the current code unless marked
 otherwise.
-
-### `record_sweep.py`
-
-- **Trim window wrap correction.** See the file's entry above.
 
 ### Open challenges
 

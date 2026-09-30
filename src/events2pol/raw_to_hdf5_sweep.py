@@ -9,8 +9,7 @@ live recording used (see "EVK4 Notes" in docs/src_overview.md). This script and
 eval_bias_configs.py share no code with raw_to_cropped_events.py or register.py.
 
 Must be run from .venv-metavision with openeb-5.3.0/build/utils/scripts/setup_env.sh sourced
-(reads .raw via metavision_core.event_io.EventsIterator, same as record_sweep.py and
-raw_to_cropped_events.py).
+(reads .raw via metavision_core.event_io.EventsIterator, same as raw_to_cropped_events.py).
 
 Input:
     - input_dir: A bias sweep's output directory (sweep_bias_configs.py's --output-dir), or a
