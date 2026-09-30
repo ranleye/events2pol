@@ -128,8 +128,8 @@ interest. Taking its logarithm gives `log(1 + D * cos(x))`, whose Fourier series
 the `beta(D)` relation planned for comparing `|c1|` with ground-truth DoLP and the harmonics that
 can contaminate the noise floor at very high DoLP.
 
-**Where:** the whole analysis approach in `eval_bias_configs.py`; **Experiments to run** and
-**Open challenges** in `src_overview.md`.
+**Where:** the whole analysis approach in `eval_bias_configs.py`; **Open challenges** in
+`src_overview.md`, and P3 in `experiments.md`.
 
 **Look up:** search terms: `Stokes parameters`, `Mueller matrix linear polarizer`,
 `degree of linear polarization`, `angle of polarization`.

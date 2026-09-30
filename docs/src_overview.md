@@ -43,12 +43,11 @@ Records a grid of bias configurations in one run.
 - Builds the configuration grid as the cross product of `bias_diff_off`, `bias_diff_on`,
   `bias_fo`, and `bias_hpf` ranges.
 - Writes one subdirectory per configuration, named
-  `{scene}_off_{v}_on_{v}_fo_{v}_hpf_{v}`, under `--output-dir`. One directory per
-  configuration is what `eval_bias_configs.find_scene_files()` requires, since it expects exactly
-  one file per suffix in the directory it is given.
+  `{scene}_off_{v}_on_{v}_fo_{v}_hpf_{v}`, under `--output-dir`. `eval_bias_configs.py` and
+  `register_sweep.py` treat every subdirectory holding `other_data.csv` as one configuration.
 - Inside each directory the five files are named by role alone: `rotation.raw` (the rotation
-  recording, covering `num_periods` 180-degree periods), `static.raw` (an 8-second recording with
-  the stage stationary, used as a noise reference), `positions.npy` (host time, raw stepper
+  recording, covering `num_periods` 180-degree periods), `static.raw` (a 5-second recording with
+  the stage stationary at the rotation's end angle, used as a noise reference), `positions.npy` (host time, raw stepper
   position), `ts_samples.npy` (host time, event timestamp), and `other_data.csv` (start angle,
   number of periods, and the four bias values).
 - The bias values appear both in the directory name and in the csv, so a configuration can be
@@ -85,8 +84,7 @@ process — a second call on an already-used device segfaults natively inside me
 decode path (reproduced and confirmed via the macOS crash report's backtrace: a dangling/null
 pointer left behind by the first iterator's torn-down state; `far: 0x8`). Biases do not survive a
 device close/reopen — confirmed to reset to the factory default of 0 — so `open_biased_device()`
-re-applies them immediately after opening, rather than once per configuration as earlier versions
-of this script did.
+re-applies them immediately after opening.
 
 ### `events2pol/temp_record.py` — Complete
 Single manual recording with bias arguments and a duration argument. Also captures the
@@ -110,26 +108,20 @@ Converts trimmed `.raw` recordings to center-cropped `.hdf5` files.
 - Writes the flat V2E schema: a single `events` dataset of shape `(N, 4)` `uint32` with columns
   `[t_us, x, y, p]`, gzip-compressed. Output basenames match the inputs.
 
-This is the only file in the pipeline that reads `.raw` outside of the recording scripts.
-
 ### `events2pol/raw_to_hdf5_sweep.py` — Complete
 Converts a bias sweep's `rotation.raw`/`static.raw` recordings (one pair per configuration
 subdirectory, as written by `sweep_bias_configs.py`) to full-sensor, flat V2E-schema `.hdf5`
-files — `eval_bias_configs.py`'s input format. The `raw_to_cropped_events.py`/`register.py`
-relationship, but for the bias-sweep pipeline instead of training data.
+files. `eval_bias_configs.py` reads `.raw` only, so these files are not an input to it.
 
-- No spatial crop and no timestamp rebasing, unlike `raw_to_cropped_events.py`:
-  `eval_bias_configs.py`'s patch coordinates are full-sensor, and `convert_positions()`'s EVT3
-  wrap-count recovery depends on the recorded, unshifted timestamp domain (`do_time_shifting=
-  False`), the same one the live recording used. Shares no code with `raw_to_cropped_events.py`
-  or `register.py`.
+- No spatial crop and no timestamp rebasing, unlike `raw_to_cropped_events.py`: the output keeps
+  full-sensor coordinates and the recorded, unshifted timestamp domain (`do_time_shifting=
+  False`), which `convert_positions()`'s EVT3 wrap-count recovery depends on. Shares no code with
+  `raw_to_cropped_events.py` or `register.py`.
 - `raw_to_full_hdf5()` reads via `EventsIterator` in `delta_t`-sized slices (default 1s) and
   writes each slice straight into a resizable, gzip-compressed hdf5 dataset (chunked at
   `HDF5_CHUNK_ROWS` = ~1M rows), rather than accumulating slices into Python lists and
-  concatenating at the end. An earlier accumulate-then-concatenate version — the same pattern
-  `eval_bias_configs.py`'s own `.raw` reader still uses, safe there because its input is already
-  cropped — held several full-size copies of a full-sensor recording in memory at once; on a
-  ~1.5 billion event recording that exceeded 32 GB and was killed by the OS. Writing incrementally
+  concatenating at the end. Accumulating would hold several full-size copies of a full-sensor
+  recording in memory at once, which exceeds 32 GB on a ~1.5 billion event recording. Writing incrementally
   bounds peak memory to one slice regardless of total recording size.
 - Recursively finds every `rotation.raw`/`static.raw` under `--input-dir` (a whole sweep directory
   or a single configuration subdirectory) and converts each independently: one bad recording, via
@@ -140,10 +132,6 @@ relationship, but for the bias-sweep pipeline instead of training data.
 - `--delete-raw` removes the source `.raw` (and its `.raw.tmp_index`, if present) once
   `verify_hdf5()` confirms the output's event count matches what was written — to reclaim the disk
   a bias sweep's full-resolution recordings use. Off by default.
-- Because conversion is per-file rather than per-configuration, a sweep can end up with some
-  configurations fully converted, some fully `.raw`, and some mixed (e.g. `rotation.hdf5` next to
-  `static.raw`) at any point mid-run. `eval_bias_configs.py`'s `find_scene_files()`/`load_events()`
-  handle exactly this: `.hdf5` or `.raw` is decided per file, not per scene or per sweep.
 
 ---
 
@@ -160,6 +148,11 @@ Registers FLIR polarization ground truth to the event data's field of view.
   frame) by coarse grid search followed by a local continuous optimizer, maximizing mutual
   information between the GT intensity crop and the median-filtered event heatmap. Both images
   are `log1p`-compressed and max-normalized before scoring.
+- `register_crop()` takes optional `min_crop_h`, `max_crop_h` (search range in GT pixels) and
+  `num_heights` (coarse-grid steps). Left at `None`, the range comes from `MIN_CROP_SCALE` and
+  `MAX_CROP_SCALE`, which are tuned for `TARGET_HW`. `max_crop_h` is always clamped to the
+  largest box that fits inside the GT frame. `save_comparison_plot()` takes a `reference_label`
+  for its titles (default `"Intensity"`). Both are used by `register_sweep.py`.
 - Multiple bias variants of the same scene are registered independently, then reconciled to one
   per-scene registration by taking the median of each parameter.
 - Outputs per scene: `{scene}.npy` (shape `(2, H, W)` `float32`, channel 0 DoLP, channel 1 AoP),
@@ -167,6 +160,53 @@ Registers FLIR polarization ground truth to the event data's field of view.
   writes per-variant comparison images.
 
 Has no Metavision SDK or torch dependency; reads event files with plain `h5py`.
+
+### `events2pol/register_sweep.py` — Complete
+Registers one shared FLIR capture to every configuration of a bias sweep, and reduces the results
+to a single GT-to-sensor mapping. Needs the Metavision SDK.
+
+- The event heatmap for a configuration is the ON+OFF count image over the first 180-degree
+  period of `rotation.raw`. `first_period_counts()` maps the logged positions into the file's
+  timestamp domain with `convert_positions()`, taking the wrap count from the first event only,
+  interpolates the period's time window, and stops reading once the window has passed.
+- The heatmap is registered against GT **DoLP**, not intensity, with `register_crop()` at the
+  full 720x1280 sensor size. The scale search range (`--min-scale`, `--max-scale`, in GT pixels
+  per sensor pixel) is set by the caller.
+- Configurations whose per-slice event rate in the window exceeds `MAX_EVENT_RATE` are left out
+  of the median. `at_bound` flags a fitted scale within 1% of either search limit.
+- Outputs: `registration_report.csv` (one row per configuration), `registration.json` (median
+  `crop_height`, `center_x`, `center_y`, plus `scale`, `gx0`, `gy0` for the mapping
+  `gx = gx0 + scale * (sx + 0.5)`, same for y, and the spread across configurations in sensor
+  pixels), and with `--plot-comparison` one comparison image per configuration.
+- `--configs` selects configuration directories by glob pattern.
+
+Registration only succeeds where polarization signal stands out from noise in the heatmap; false
+fits in noise-dominated configurations tend to land on the same few parameter values, and the
+median over configurations is insensitive to them. The consistency check counts every included
+configuration, so a false fit sets `consistent` to false even when the median is correct. The
+`scene_b3` registration and its results are E1 in [experiments.md](experiments.md).
+
+### `events2pol/select_patches.py` — Complete
+Interactive matplotlib tool for choosing patch origins in full-sensor coordinates.
+
+- Resamples GT DoLP and AoP onto the 1280x720 sensor grid with `apply_registration()`, using a
+  `registration.json` from `register_sweep.py`. `apply_registration()` rounds the GT box to whole
+  GT pixels, which can shift the layers by up to about 0.7 sensor pixels.
+- Panels: full GT DoLP with the sensor's field of view outlined; DoLP and AoP in sensor
+  coordinates; and, with `--config-dir`, that configuration's first-period heatmap. The three
+  sensor-coordinate panels share axes.
+- A left click (with zoom/pan off) places a grid of patches (`--grid`, default 6x6; `--gap`,
+  default 8 px between patches; `--patch-size`, default 8) whose first origin is the pixel under
+  the cursor. Clicking again moves it. Each placement prints the grid's patch mean DoLP range,
+  mean within-patch DoLP std, and the patches' AoP deviation from the set's mean AoP
+  (double-angle). A grid that would extend past the sensor is rejected.
+- When the window is closed, the last grid placed is added to `--output` (default
+  `patch_sets.json` next to the registration file) as a list of `[x, y]` origins, under the first
+  unused key `set_1`, `set_2`, and so on. Existing keys are not changed. Closing without placing
+  a grid writes nothing. One grid is saved per session.
+- `--patches` takes a json file `{"set name": [[x, y], ...]}`, draws each set, and prints each
+  patch's statistics plus, per set, the range of patch mean DoLP and the patches' AoP deviation
+  from the set's mean AoP.
 
 ### `events2pol/utils/FLIR_utils.py` — Complete
 Functions for reading FLIR polarization captures.
@@ -238,15 +278,18 @@ Vendored third-party contrast-maximization code (Stoffregen et al.).
 
 ## Bias configuration analysis
 
-### `events2pol/eval_bias_configs.py` — WIP
-Evaluates bias sweep recordings and reports per-configuration metrics.
+### `events2pol/eval_bias_configs.py` — Complete
+Evaluates every configuration of a bias sweep for a set of patch sets and reports metrics per
+(configuration, set).
 
-Reads each scene's rotation/static recordings from either format: `.hdf5` (as written by
-`raw_to_hdf5_sweep.py`) or the original `.raw` (as written directly by `sweep_bias_configs.py`).
-Format is resolved per file, not per scene or per sweep, so a sweep `raw_to_hdf5_sweep.py` is
-still converting — even one configuration whose rotation file is `.hdf5` and static file is still
-`.raw` — evaluates correctly as-is. The Metavision SDK is only imported when a `.raw` file is
-actually encountered, so a scene whose files are both already `.hdf5` needs no SDK installed.
+Reads `.raw` recordings only, as written by `sweep_bias_configs.py`, so it needs the Metavision
+SDK and the `events2pol` conda environment. Each configuration directory must contain
+`rotation.raw`, `static.raw`, `positions.npy`, `ts_samples.npy`, and `other_data.csv`, matched by
+exact name. Other files in the directory, such as macOS `._*` files, are ignored.
+
+Recordings are streamed, and only events inside the patch sets' bounding boxes are kept. A
+full-sensor rotation recording held whole is 7–27 GB on `scene_b3`; the two 88x88 px boxes of the
+current sets keep about 1.7% of that.
 
 Analysis approach: each rotation event is assigned an LP angle by interpolating its timestamp
 against the logged position series, and those angles are histogrammed per 180-degree period.
@@ -256,11 +299,8 @@ series.
 
 Before analysis, both recordings are gated on event rate: if any `delta_t`-sized slice exceeds
 `MAX_EVENT_RATE` (100 million events per second), the recording is treated as unusable and its
-bias configuration is skipped. For a `.raw` file the check runs while the file is streamed, so a
-recording that fails is rejected before its events are held in memory; a `.hdf5` file has no
-comparable partial-read path (h5py would have to decompress a whole gzip chunk regardless), so
-`load_hdf5_events()` reads the full array first and applies the same per-slice gate, over the same
-absolute-`delta_t`-aligned windows, afterward.
+bias configuration is skipped. The rate is measured on each whole slice, before the slice is
+filtered to the boxes.
 
 Patches are grouped into named sets. Every patch in a set is meant to see the same polarization
 state, all patches share one size, and sets are evaluated independently of one another. Each
@@ -282,20 +322,61 @@ Because the waveform is a running sum, its noise is shaped by the summation's `1
 back to the fundamental. A flat median would otherwise measure the floor where the summation has
 suppressed it most.
 
-Input loading, per-patch analysis, and the per-set metrics are complete. `main()` evaluates one
-scene directory and prints, for each set, the pooled metrics and one line per patch. Still
-outstanding: the loop over every bias configuration directory, real patch sets, and csv output to
-`--output-dir`.
+The threshold ratio is estimated by subtracting noise measured in the static recording. How
+errors in that noise estimate propagate into the metrics is described in **Threshold ratio and the
+static noise reference** below.
+
+**Hot-pixel masking.** Before the patches are evaluated, `hot_pixel_masks()` counts each pixel's
+ON and OFF rotation events over the analyzed periods. A pixel is masked when either count exceeds
+`HOT_PIXEL_FACTOR` (20) times the median count of that polarity over all pixels of its set. The
+median is taken per set because every patch of a set sees the same polarization state. Masked
+pixels are removed from both the rotation and the static data of their patch, and the per-pixel
+normalizations use the number of unmasked pixels. A patch with more than `MAX_MASKED_FRACTION`
+(25%, 16 of 64) of its pixels masked is dropped: its threshold ratios are set to `NaN`, which
+removes all of its samples from `Q` and SNR. Without masking, one hot pixel dominates its patch's
+histograms, which gives that patch a `|c1|` many times larger than its neighbours and a phase
+unrelated to the scene; see **Hot pixels** under **EVK4 Notes** for the measured behaviour and
+why a factor of 20 is not critical.
+
+**Running it.** `--input` is the sweep directory, `--patches` the json written by
+`select_patches.py`, `--configs` an optional glob selecting configuration directories, and
+`--output-dir` receives the outputs. Patch size is 8 and there are 360 bins per period, both set
+in `main()`. Each configuration is evaluated inside a `try`: `EventRateExceeded` gives status
+`rate_exceeded`, any other exception gives status `error`, and the run continues with the next
+configuration. The terminal shows one line per set per configuration.
+
+**Outputs.**
+- `bias_metrics.csv`: one row per (configuration, set), written and flushed after each
+  configuration, so an interrupted run keeps every finished configuration. Columns: `config`, the
+  four biases, `set`, `status`, `message`, `num_patches`, `n_valid`, `n_samples`, `Q`, `q_dof`,
+  `q_rel_uncertainty` (`1/sqrt(4*dof)`), `snr_median`, `set_phase_deg`, `max_abs_phase_dev_deg`,
+  `threshold_ratio_median`, `on_noise_rate_median`, `off_noise_rate_median`,
+  `closure_residual_norm_median`, `masked_pixels` and `dropped_patches` (totals over the set),
+  `Q_raw_r`, `q_dof_raw_r`, `snr_median_raw_r`, and `n_valid_raw_r` (the same metrics with the
+  uncorrected threshold ratio, from `raw_threshold_ratios()`), `rotation_events`,
+  `static_events` (whole-recording counts), and `elapsed_s`. Rows of failed configurations have
+  `NaN` metrics.
+- `arrays/{config}.npz`: one file per configuration with status `ok`, written by
+  `write_arrays()` with `np.savez_compressed`. Keys of each set are prefixed `{set}__`: `origins`
+  `(P, 2)`, `c1` `(P, R)` complex, `snr_single`, `threshold_ratios`, `closure_residuals`,
+  `closure_residuals_norm` (all `(P, R)`), `phase_histograms` `(P, R, 2, B)` `int32` (ON at index
+  0), `on_noise_rate` and `off_noise_rate` `(P,)`, `pixel_counts` `(P, 2, S, S)` `int32`
+  (per-pixel ON/OFF rotation counts over the analyzed periods), and `mask` `(P, S, S)` `bool`
+  (masked pixels). Shared keys: `period_edges`, `period_durations`, `patch_size`, `num_bins`, and
+  the four biases. `P` is patches, `R` rotations, `B` bins, `S` patch size; `NaN` marks skipped
+  samples. Read with `np.load(path)['high_dolp__c1']`. The histograms are per patch, not per
+  pixel, so a different masking threshold can be judged from `pixel_counts` but applying it
+  requires re-running the evaluation.
 
 - `EventRateExceeded`: exception carrying the measured rate and the offending file. Raised by
-  `load_hdf5_events()` and `load_raw_events()`, and caught in `main()`, so the choice to skip or
-  stop belongs to the caller rather than to the reader.
-- `find_scene_files()`: locates the five per-recording files in a scene directory. `rotation` and
-  `static` each match either a `.hdf5` or a `.raw` suffix; the other three roles match one suffix
-  each. Raises if a role is missing, if a suffix matches more than one file, or if both a `.raw`
-  and a `.hdf5` candidate are present for the same role (ambiguous — which one is current is not
-  decidable from the directory alone).
-- `load_scene_metadata()`: reads start angle and period count from the single-row csv.
+  `load_raw_events_in_boxes()` and caught in `main()`, so the choice to skip or stop belongs to
+  the caller rather than to the reader.
+- `find_config_dirs()`: subdirectories of the sweep directory that match a glob and contain
+  `other_data.csv`. Also used by `register_sweep.py`.
+- `find_scene_files()`: paths of the five per-configuration files, by exact name
+  (`SCENE_FILES`). Raises if any is missing.
+- `load_scene_metadata()`: reads start angle, period count, and the four biases from the
+  single-row csv, as a dict. Also used by `register_sweep.py` and `select_patches.py`.
 - `convert_positions()`: converts logged host times to the camera's timestamp domain in
   microseconds using the median offset from `ts_samples`, converts raw stepper counts to
   degrees, unwraps the angle at a 360-degree period, and removes duplicate angles.
@@ -306,23 +387,27 @@ outstanding: the loop over every bias configuration directory, real patch sets, 
   every event a whole number of `2**24` microsecond periods earlier. That count is not stored in
   the file, so it is recovered from the rotation recording's first and last timestamps, which the
   function takes as an argument, and subtracted from the converted position times. The two
-  recovered counts must agree or the function raises.
-- `load_hdf5_events()`: reads a flat V2E-schema `.hdf5` file (as written by
-  `raw_to_hdf5_sweep.py`) into a structured array with fields `t`, `x`, `y`, `p` — the same fields
-  `load_raw_events()` produces, so every downstream function needs no change based on format.
-- `load_raw_events()`: reads a `.raw` file, via `EventsIterator` with `do_time_shifting=False`,
-  into one concatenated Metavision structured array with fields `t`, `x`, `y`, `p`. Imports the
-  Metavision SDK locally rather than at module level, so it's only required when a `.raw` file is
-  actually hit.
-- `load_events()`: dispatches to `load_hdf5_events()` or `load_raw_events()` based on the given
-  path's extension. What lets `evaluate_scene()` stay agnostic to which format a given
-  configuration — or even a given file within one configuration — happens to be in.
+  recovered counts must agree or the function raises. The last timestamp may be `None`, for a
+  caller that has read only the start of the file; the count then comes from the first
+  timestamp alone, without the agreement check.
+- `set_bounding_boxes()`: one box `(x0, y0, x1, y1)` per patch set, `x1`/`y1` exclusive.
+- `load_raw_events_in_boxes()`: streams a `.raw` file with `EventsIterator`
+  (`do_time_shifting=False`), applies the rate gate to each whole slice, and keeps only the
+  events inside any box. Returns the kept events (a Metavision structured array with fields `t`,
+  `x`, `y`, `p`) and the whole recording's first and last timestamps and event count, which the
+  kept events cannot recover.
 - `split_on_off()`: splits an event array by polarity.
 - `patch_mask()`: boolean mask selecting events inside a square patch.
+- `hot_pixel_masks()`: per-pixel ON/OFF rotation counts over a time window for every patch of a
+  set, and the hot-pixel mask derived from them (see **Hot-pixel masking** above).
 - `noise_rates()`: per-pixel ON and OFF noise rates from the static recording.
 - `estimate_threshold_ratio()`: subtracts noise-rate-scaled counts from ON and OFF totals and
   divides, estimating the contrast threshold ratio. Returns `NaN` when the noise-corrected ON
   count is non-positive.
+- `raw_threshold_ratios()`: per-period `OFF / ON` from a patch's histograms, without noise
+  subtraction; `NaN` for a zero ON count or a dropped patch. It makes each period close exactly,
+  and its error is bounded (see **Threshold ratio and the static noise reference**). `main()`
+  runs `analyze_patch_set()` a second time with these ratios for the `_raw_r` csv columns.
 - `compute_period_edges()`: period boundary angles, and the time spent in each period.
 - `build_phase_histograms()`: per-period ON and OFF phase histograms, shape
   `(num_periods, 2, num_bins)`.
@@ -346,9 +431,15 @@ outstanding: the loop over every bias configuration directory, real patch sets, 
   factor converting the median to a mean.
 - `snr_single()`: fundamental power divided by `noise_floor()`.
 - `evaluate_patch()`: all of the above for one patch, returning a metrics dict containing the
-  per-period histograms, their sum across periods, per-period threshold ratios, and noise rates.
-- `evaluate_scene()`: one bias configuration end to end. Takes a dict of named patch sets and
-  returns, for each set name, one metrics dict per patch.
+  per-period histograms, their sum across periods, per-period threshold ratios, noise rates, the
+  number of masked pixels, and whether the patch was dropped. Takes the patch's mask, and the
+  static recording's duration, since that is a property of the whole recording.
+- `evaluate_scene()`: one bias configuration end to end. Loads both recordings restricted to the
+  sets' boxes, trims the first second of the static recording (relative to its first event),
+  converts the positions using the rotation recording's first and last timestamps, computes the
+  hot-pixel masks over the span of the analyzed periods, and evaluates every patch. Returns the
+  per-patch metrics per set, the metadata, the period edges and durations, the whole-recording
+  event counts, and the per-pixel counts and masks.
 - `phase_angle_deg()`: `-angle(c1) / 2` in degrees over `[0, 180)`, the angle of a waveform
   `cos(2 * (theta - phi))` given numpy's DFT sign convention. It matches the AoP up to an offset
   and a direction convention that have not been calibrated against ground truth.
@@ -361,6 +452,8 @@ outstanding: the loop over every bias configuration directory, real patch sets, 
   Also returns `Q`'s degrees of freedom, each patch's own `Q`, the list of skipped
   (patch, rotation) pairs, the set's phase angle, each patch's phase angle, and each patch's
   deviation from the set's phase angle.
+- `finite_summary()`, `csv_row()`, `write_arrays()`, `print_set_line()`: output helpers for
+  `main()`, producing the csv rows, the npz files, and the terminal lines described above.
 
 ### `events2pol/temp_bias_sweep_sanity_check.py` — Complete
 Plots event rate and stage angular velocity for one bias sweep recording, to check for red
@@ -386,6 +479,181 @@ each using `register.py`'s functions, and writes them side by side as one image.
 
 ---
 
+## Threshold ratio and the static noise reference
+
+Theory behind `estimate_threshold_ratio()` and its known weaknesses. The code does only what that
+function's entry describes. Tests of these ideas are recorded in [experiments.md](experiments.md):
+E4, E7, and E8 have been run; P4 is planned.
+
+### How the noise estimate enters `r`
+
+Per pixel, over one period of duration `T`, the rotation counts are signal plus noise:
+
+```
+ON  = S_on  + N_on          true ratio:  r = S_off / S_on
+OFF = S_off + N_off
+```
+
+The static recording gives `n_on * T = N_on + eps_on` (and likewise for OFF), where `eps` is the
+error of the noise estimate. Substituting into the estimator:
+
+```
+r_hat = (OFF - n_off*T) / (ON - n_on*T)
+      = (S_off - eps_off) / (S_on - eps_on)
+
+r_hat / r = (1 - eps_off/S_off) / (1 - eps_on/S_on)
+          ~ 1 - eps_off/S_off + eps_on/S_on        (valid only while eps << S)
+```
+
+The noise itself cancels exactly; only the error of its estimate remains, and it is subtracted
+from the signal counts.
+
+If both polarities' estimates are off by the same fraction `f` of their noise
+(`eps_on = f * N_on`, `eps_off = f * N_off`), the first-order error is
+
+```
+r_hat / r - 1 ~ f * (N_on/S_on - N_off/S_off) = f * (N_on/S_on) * (1 - rho/r),    rho = N_off/N_on
+```
+
+- The error depends on the difference between the two polarities' noise-to-signal ratios, so
+  the two terms partly cancel.
+- The cancellation is complete, and exact rather than first-order, when the noise has the same
+  OFF/ON balance as the signal (`rho = r`): then
+  `r_hat = r * (S_on - f*N_on) / (S_on - f*N_on) = r` for any `f`. Equal noise in both
+  polarities (`rho = 1`) cancels only if the signal is also balanced (`r = 1`).
+- On `scene_b3` the static noise was OFF-heavy (`rho` about 1.1–1.3, E4 in
+  [experiments.md](experiments.md)) while the median `r` of usable configurations ranged from
+  about 0.85 to 1.5, so `(1 - rho/r)` ranges from about -0.5 to +0.3: the cancellation reduces
+  the error by at least about 2 times, and by much more where `rho` and `r` happen to be close,
+  but does not remove it in general.
+- The error still scales with `N_on / S_on`, so the same `f` gives a negligible error where
+  signal dominates and a large one where noise dominates. As `f * N_on` approaches `S_on`, the
+  denominator approaches zero and `r_hat` becomes very large, negative, or undefined.
+  `estimate_threshold_ratio()` returns `NaN` whenever the corrected ON count is not positive, and
+  that sample is dropped. (It does so even in the exact-cancellation case, where numerator and
+  denominator would both be negative with the correct ratio.)
+
+Whether `eps` is proportional to `N` depends on the source of the error:
+
+| Source | How `eps` scales | Notes |
+|---|---|---|
+| Intensity mismatch at the end angle (see below) | `eps = f * N`, proportional | Under the `k * I^beta` model, `f = I(theta_end)^beta / <I^beta> - 1`, set by `D`, `phi`, `beta` and the geometry. `f` is the same across configurations only if `beta` is. |
+| Any intensity-independent difference between the two recordings | Additive, not proportional to `N` | For example, the static recording is made on a freshly reopened device. |
+| Poisson counting error of the static recording | `sqrt(N)`, so `eps / N` falls as noise rises | About 2–3% per patch here (next paragraph). |
+
+The same `f` for ON and OFF is roughly supported by E4 in [experiments.md](experiments.md), where
+the static/rotation rate ratio was nearly the same for ON and OFF. That is two sets in three
+configurations, so it is suggestive only.
+
+The static recording is 5 s, of which 4 s are used. At the 4–9 ON events per pixel per second
+observed in E4, a patch of 64 pixels collects roughly 1000–2300 static events, a Poisson error of
+2–3% on the noise rate; quieter configurations have fewer events and a larger relative error. A systematic error of the size described in **Intensity at the end angle** below
+is larger than that.
+
+### The screening argument
+
+The reasoning behind using a static recording as the noise reference:
+
+> Stop the stage, record at matched illumination and biases, count ON and OFF events per unit
+> time. Known limitation: stopping the stage freezes each pixel at whatever intensity it was at,
+> and DVS noise is intensity-dependent, so this measures the noise rate at that intensity, not
+> the intensity-weighted average over a sweep. For screening this is tolerable, because the
+> estimate feeds only into `r`, and an error there produces a shape distortion that is similar
+> across configurations and largely cancels when ranking.
+
+Where it holds:
+- The static recording is taken at the same end angle in every configuration (same start angle
+  and period count), so each patch's intensity mismatch is the same geometric factor in every
+  configuration.
+- `Q` divides each patch by its own coherent mean. An error in `r` that is the same for every
+  rotation of a patch distorts all of that patch's waveforms in the same way and largely cancels
+  in `Q`.
+
+Where it does not:
+- The error in `r` scales with `N_on / S_on` times `(1 - rho/r)` (see above). Both factors can
+  differ between configurations, and `N_on / S_on` is exactly what separates good from noisy
+  configurations, so the error is not similar across configurations. It is small in configurations with
+  a strong signal and large in noisy ones.
+- In noise-dominated configurations samples become `NaN` and are dropped, so `Q` rests on fewer,
+  and possibly selected, samples (`n_valid` in the csv).
+- SNR is more sensitive than `Q`: the waveform distortion from a wrong `r` adds power at the
+  harmonics that `noise_floor()` uses, which raises the estimated floor.
+- The configurations most affected are those near the boundary between usable and
+  noise-dominated, which is where a ranking is most sensitive.
+
+E7 in [experiments.md](experiments.md) tested this on `scene_b3`: the best configurations were
+the same under every estimate of `r`, while the middle and lower ranks, and which configurations
+had enough valid samples, depended on it. `raw_threshold_ratios()` and the `_raw_r` csv columns
+report the metrics with the uncorrected ratio alongside the noise-corrected ones.
+
+### The uncorrected ratio
+
+`raw_threshold_ratios()` uses `r_raw = OFF / ON` over each period, including noise events.
+
+- Noise that is uniform in phase adds the same count to every bin. In the running sum that is a
+  linear ramp, and the closure detrend in `reconstruct_log_intensity()` removes a linear ramp
+  exactly. So the noise events themselves never change the waveform's shape; `r` matters only for
+  how the ON and OFF signal events are weighted against each other.
+- `r_raw = (S_off + N_off) / (S_on + N_on)` lies between the signal's ratio `S_off / S_on` and the
+  noise's ratio `N_off / N_on`. Its error is therefore bounded, and it cannot become negative or
+  undefined unless a period has no ON events at all.
+- The noise-corrected estimate is unbiased only if the noise estimate is exact, and becomes
+  unstable as the signal approaches the noise (see above). The two estimates trade bias for
+  stability; which gives the more meaningful `Q` has not been established.
+- With `r_raw`, the closure residual is zero by construction, so `closure_residuals` carries no
+  information for these columns.
+
+### Intensity at the end angle
+
+`sweep_bias_configs.py` records `static.raw` right after the rotation, with the stage stopped at
+the rotation's end angle `theta_end`. Light with DoLP `D` and AoP `phi` behind a polarizer at
+angle `theta` has intensity
+
+```
+I(theta) = (I_0 / 2) * (1 + D * cos 2(theta - phi))
+```
+
+During the rotation a pixel sees every angle; in the static recording it sees only `theta_end`,
+where its intensity is between `(1 - D)` and `(1 + D)` times its average over a period.
+
+Model the noise rate as `k * I^beta`, where `k` collects everything independent of intensity.
+`beta = 1` is proportional, `beta = 0` is independent of intensity, and `beta < 0` means noise
+falls as intensity rises. The sign and size of `beta` for the EVK4 at these biases are not known:
+DVS noise has more than one mechanism, and they do not all depend on intensity in the same
+direction.
+
+If the rotation events are nearly all noise, the model predicts
+
+```
+static   = k * I(theta_end)^beta
+rotation = k * < I(theta)^beta >                 < > = average over theta from 0 to 180 deg
+
+static / rotation = (1 + D * cos 2(theta_end - phi - offset))^beta / < (1 + D * cos 2 theta)^beta >
+```
+
+- `k` and `I_0 / 2` cancel in the ratio.
+- `offset` is the unknown constant between the GT's AoP frame and the stage's angle frame; the
+  direction of rotation may also be reversed relative to the GT's convention.
+- The denominator does not depend on `phi`, since averaging over a whole period removes the
+  phase; it depends only on `D` and `beta`, and equals 1 for `beta = 1`.
+- For small `D`, `log(static / rotation) ~ beta * D * cos 2(theta_end - phi - offset)`.
+- A constant term `c` added to the log would absorb any intensity-independent difference between
+  the two recordings, such as the static recording being made on a freshly reopened device.
+
+The observation that motivated this hypothesis is E4 in [experiments.md](experiments.md): in
+noise-dominated `scene_b3` configurations the static rate exceeded the rotation-time rate by up
+to 21%. Two sets give two data points per configuration, which any monotonic dependence on
+intensity can fit, so this is a hypothesis, not a result; P4 in the same file would test it.
+
+What `scene_b3` can identify: the sensor sees only the monitor screen, where GT AoP spans only
+about 145–165 degrees while `D` spans about 0.25–0.75. With `phi` nearly constant, a fit mostly
+sees `c + (beta * cos Delta) * D`, with `Delta = 2(theta_end - phi - offset)`. It can show
+whether the static/rotation ratio depends on `D`, and whether that dependence is consistent
+across configurations, but not `beta` and `offset` separately. Separating them needs a scene with
+a wide range of AoP, or a known `offset`.
+
+---
+
 ## Package files
 
 `events2pol/__init__.py`, `events2pol/utils/__init__.py`,
@@ -401,23 +669,6 @@ exist to make the directories importable packages.
 Remaining work and known obstacles. Items are derived from the current code unless marked
 otherwise.
 
-### `eval_bias_configs.py`
-
-- **Bias configuration loop.** `main()` evaluates the single directory given by `--input`. The
-  loop over every configuration directory is marked by a `TODO`; the `EventRateExceeded` handler
-  is already written to `return` where it should `continue`. `sweep_bias_configs.py` writes one
-  directory per configuration under a common parent, so the loop is over the subdirectories of
-  `--input`, and each configuration's bias values come from its `other_data.csv` rather than from
-  parsing the directory name.
-- **Real patch sets.** `patch_sets` in `main()` holds one placeholder set, `'high_dolp':
-  [(0, 0)]`. Real sets, including at least one low-DoLP set, need to be chosen from the
-  registered ground truth. `temp_find_lowest_dolp_region.py` finds single low-DoLP windows; there
-  is no tool yet for finding several windows that share one polarization state.
-  Registered ground truth is in the 480x640 center crop, whose origin is at `(x=320, y=120)` on
-  the 1280x720 sensor, while `eval_bias_configs.py` reads full-sensor recordings. Coordinates
-  taken from ground truth must be offset by that amount.
-- **Result output.** `--output-dir` is created but never written to. Results are printed only.
-
 ### `record_sweep.py`
 
 - **Trim window wrap correction.** See the file's entry above.
@@ -428,107 +679,62 @@ otherwise.
   its own coherent mean, a patch with little signal has a small, noise-dominated mean and so a
   large relative scatter, and the pooled value is driven by it. Raw pooling had the same problem
   once, at the level of the whole set. This matters most for a low-DoLP set, which is exactly
-  where the signal is smallest. The per-patch `Q` column in `main()`'s output shows when one
-  patch is responsible, but there is no policy for excluding it.
+  where the signal is smallest. Each patch's own `Q` can be computed from the `c1` array in the
+  npz files to see when one patch is responsible, but there is no policy for excluding it.
+  Hot pixels, the most extreme case of one patch dominating, are masked (see
+  `eval_bias_configs.py`).
 - **Uncertainty of `Q`.** Each complex degree of freedom contributes two real ones, so `Q`
   carries about `1/sqrt(4*dof)` of relative uncertainty on itself, where `dof` is the sum over
   patches of `(valid measurements - 1)`. For 6 rotations that is 22% with one patch and 7.9% with
   8 patches. The second figure assumes patches and rotations are independent samples. That held
-  on the recording in `data/orig_events/` (see **Experiments to run**), but has not been checked
-  on any other recording.
+  on the recording in `data/orig_events/`, but has not been checked on any other recording (P1 in
+  [experiments.md](experiments.md)).
 - **Undefined threshold ratios.** `estimate_threshold_ratio()` returns `NaN` when a patch's
   noise-corrected ON count is non-positive, which drops that (patch, rotation) sample from every
   metric. Patches that are dark, low-contrast, or recorded under a noisy bias configuration can
   lose enough samples to make `Q` unreliable. `analyze_patch_set()` reports `n_valid` and
-  `skipped` so this is visible, but there is no policy for what to do about it.
+  `skipped` so this is visible, but there is no policy for what to do about it. On `scene_b3`
+  this affects mainly the `low_dolp` set and the noisiest configurations. Why noise-dominated
+  configurations produce `NaN` is derived in **Threshold ratio and the static noise reference**.
+- **Noise reference at a single polarizer angle.** The static recording is taken at the
+  rotation's end angle, so each patch's noise rate is measured at one intensity rather than the
+  average over a period. If noise depends on intensity, this biases the noise estimate by a
+  factor that depends on each patch's DoLP and AoP. See **Intensity at the end angle**; untested.
 - **Harmonics at very high DoLP.** The log-intensity behind a rotating polarizer is
   `log(1 + D * cos(x))`, which is not a pure sinusoid. Its harmonics have amplitude
   `2 * beta**n / n` with `beta = (1 - sqrt(1 - D**2)) / D`, so at high DoLP some of them rise
   above the noise floor that `noise_floor()` estimates. The median absorbs this: in a noise-free
   simulation, harmonics cap `SNR_single` at about 3000 for DoLP 0.999 and at more than 10^11 for
   DoLP 0.99. This only matters for DoLP very close to 1.
-- **Existing recordings predate the current layout.** The recording under `data/orig_events/` is
-  named `*_events.raw` and has no static recording, so `find_scene_files()` rejects it. Without a
-  static recording there are no noise rates and therefore no threshold ratios. The bias sweep
-  needs to be re-recorded with the current `sweep_bias_configs.py` before the evaluation can run
-  end to end.
+- **Recordings.** The `scene_b3` sweep (`I:\events2pol_data\orig_events\scene_b3`, external HDD,
+  42 configurations, 5 periods each, `.raw`) uses the current layout; its ground truth is
+  `I:\events2pol_data\gt_raw\scene_b3.h5`. The scene is an LCD monitor with its polarizing film
+  removed, so GT intensity is nearly uniform and registration uses DoLP. Its evaluation with
+  hot-pixel masking is written to `data/bias_eval/scene_b3_masked/`. The recording under
+  `data/orig_events/` is named `*_events.raw` and has no static recording, so
+  `find_scene_files()` rejects it.
 - **Stage speed, and the cost of a sweep.** The rotation stage runs below 50 degrees per second,
   so one 180-degree period takes roughly 9 seconds (measured: 8.8 to 8.9 seconds per period).
   This is accepted for the proof of concept, but it sets the cost of a full sweep. At
-  `num_periods = 6` each configuration spends about 54 s rotating (1100 degrees, including the
-  20 degrees of padding `record_angle_sweep()` adds), about another 54 s returning to the start
-  angle, and 8 s on the static recording, so the 81-configuration grid takes roughly 2.6 hours.
-  The return leg assumes `set_angle(precision=True)` is a direct move; if it forces a home-to-
-  switch cycle first, add that. Disk is roughly 198 GB for the same grid, scaled from the 3.25 GB
-  8-period recording in `data/orig_events/` — which is the grid's quietest corner, so the more
-  sensitive configurations will run above that.
+  `num_periods = 5` (the value in `sweep_bias_configs.py`) each configuration spends about 46 s
+  rotating (920 degrees, including the 20 degrees of padding `record_angle_sweep()` adds), about
+  another 46 s returning to the start angle, and 5 s on the static recording, so the current
+  42-configuration grid takes roughly 70 minutes. The return leg assumes
+  `set_angle(precision=True)` is a direct move; if it forces a home-to-switch cycle first, add
+  that. Disk for `scene_b3`, measured: 114 GB of rotation recordings (1.7–4.2 GB each, larger at
+  more sensitive biases) and 12 GB of static recordings.
 
-### Experiments to run
+### Experiments
 
-Planned once a full bias sweep has been recorded. Ground truth for the same scene comes from the
-Sony polarization camera (FLIR capture).
-
-1. **Record the bias sweep and ground truth.**
-   - Run `sweep_bias_configs.py` so that every configuration has both a rotation recording and a
-     static recording, then capture ground truth of the same scene. The run takes hours (see
-     **Open challenges**); pause it with the `PAUSE` file and restart an interrupted one with
-     `--resume`. A configuration that holds no `other_data.csv` did not finish.
-   - Register the ground truth with `register.py`. It takes cropped `.hdf5` event files, so at
-     least one configuration has to be converted with `raw_to_cropped_events.py` first.
-   - When evaluating each configuration, check the wrap correction message printed by
-     `convert_positions()`, and check the spread of the period durations for rotations whose
-     stage rate differs from the rest.
-
-2. **Choose patch sets from ground truth.** Select sets of same-size patches: at least one
-   high-DoLP set and one low-DoLP set. A uniform DoLP within a set is what `Q` needs, since it
-   pools relative scatter. A uniform AoP is not required by `Q`, but it is the basis on which a
-   set is selected and it is what `patch_phase_deviation_deg` checks, so keep it uniform and use
-   that column to confirm. Offset the coordinates from the crop frame to the sensor frame (see
-   above).
-
-3. **Re-run the patch/rotation independence test.** This tests whether scatter across patches
-   and scatter across rotations are interchangeable, which is what pooling them into one `Q`
-   assumes.
-   - Method: compute `c1` for every (patch, rotation) pair, and divide each patch's values by
-     that patch's own coherent mean, then subtract 1. The result is a dimensionless residual that
-     is comparable between patches even when their AoP differs, and is the same quantity
-     `pooled_relative_q()` sums. From it, compute:
-     - the mean over patches of the scatter across rotations;
-     - the mean over rotations of the scatter across patches;
-     - the RMS of the residual averaged over patches for each rotation, divided by
-       `RMS(all residuals) / sqrt(num_patches)`, which is the value expected if patches are
-       independent;
-     - the correlation of the residual series between every pair of patches.
-   - Expected result if patches and rotations are independent: the two scatters are equal, the
-     ratio is near 1, and the pairwise correlations are centered on 0. A ratio well above 1, or
-     mostly positive correlations, means there is a per-rotation effect shared by all patches,
-     such as a stage-rate change, which scatter across patches cannot detect.
-   - Result on the recording in `data/orig_events/` (9 patches on a 3x3 grid, 8 rotations): the
-     scatters were 0.0154 across rotations and 0.0152 across patches, the ratio was 0.86, and the
-     36 pairwise correlations had a mean of -0.003 with 53% positive.
-   - Run it on several configurations, including noisy ones, because a shared per-rotation
-     effect may only appear under some bias settings.
-
-4. **Calibrate the phase angle against ground truth.** Compare each patch's
-   `phase_angle_deg()` with its ground-truth AoP, and fit the constant offset and the direction
-   (whether the angle increases or decreases with AoP). `sweep_bias_configs.py` starts each
-   period at 51.15 degrees, the same value as `LP_ANGLE_OFFSET`, which `convert_positions()`
-   does not apply.
-
-5. **Compare `|c1|` with ground-truth DoLP.** For a patch of `N` pixels over `B` bins,
-   `|c1| = N * beta(D) * B / theta_OFF`, with `beta(D) = (1 - sqrt(1 - D**2)) / D` (this
-   relation was checked numerically against the DFT of `log(1 + D * cos(x))`). `beta` is close to
-   `D / 2` at low DoLP and approaches 1 as DoLP approaches 1. Plotting `|c1| / N` against
-   `beta(D)` from ground truth should therefore give a line through the origin with slope
-   `B / theta_OFF`, which would give an estimate of the OFF contrast threshold. Noise events and
-   refractory losses are not included in this relation and may bend the line.
+Completed and planned experiments are recorded in [experiments.md](experiments.md).
 
 ---
 
 ## EVK4 Notes
 
-Non-obvious behaviour of the EVK4 and the Metavision SDK. Every item here was measured against
-the recording in `data/orig_events/`, not taken from documentation.
+Non-obvious behaviour of the EVK4 and the Metavision SDK. Every item here was measured, not taken
+from documentation: **Hot pixels** on the `scene_b3` sweep, everything else on the recording in
+`data/orig_events/`.
 
 ### EVT3 timestamps wrap every 2^24 microseconds
 
@@ -582,7 +788,7 @@ timestamp, is congruent to `-1` modulo the default `delta_t` of 10000 microsecon
 
 A slice can also be empty, and the final slice of a file may be shorter than `delta_t`. Dividing
 an event count by `delta_t` therefore understates the rate for that last slice, which is why
-`eval_bias_configs.load_raw_events()`'s rate gate cannot produce a false positive.
+`eval_bias_configs.load_raw_events_in_boxes()`'s rate gate cannot produce a false positive.
 
 ### Event array layout
 
@@ -591,20 +797,44 @@ an event count by `delta_t` therefore understates the rate for that last slice, 
 `1` for ON and `0` for OFF.
 
 The itemsize matters for memory: the 900 million event recording in `data/orig_events/` occupies
-about 14 GB once held as one concatenated array. `eval_bias_configs.load_raw_events()` builds
-exactly that (safe there because a sweep's rotation/static recordings are much smaller than a
-full scene capture), which is why its rate gate checks each slice before appending rather than
-after reading the whole file. `raw_to_hdf5_sweep.py`'s own `.raw` reader avoids this same
-accumulate-then-concatenate pattern instead, because its input is a full-sensor recording an order
-of magnitude larger — see its entry above.
+about 14 GB once held as one concatenated array. This is why
+`eval_bias_configs.load_raw_events_in_boxes()` keeps only the events inside the patch boxes of
+each slice, and why `raw_to_hdf5_sweep.py` writes each slice to disk as it is read.
 
 Sensor geometry from `get_size()` is `(720, 1280)` as `(height, width)`. `raw_to_cropped_events.py`
 center-crops this to `(480, 640)`.
+
+### Hot pixels
+
+Measured on `scene_b3` rotation recordings, as per-pixel ON and OFF counts over the 5 analyzed
+periods (about 44 s) within the 72 selected patches, each divided by its set's median for that
+polarity (E5 in [experiments.md](experiments.md)).
+
+- Hot pixels fired in the OFF polarity only.
+- The strongest hot pixels produced 1,500–6,000 times the median count. Several pixels in the
+  same configuration had exactly the same count (for example 521,634, about 11,800 events per
+  second), which suggests they fire continuously at a maximum rate rather than being moderately
+  noisy.
+- The number of hot pixels depends on the OFF bias: none in the patches at OFF = -10, 3–5 per set
+  at OFF = -20, and 11–16 per set at OFF = -30, largely independent of ON, FO, and HPF.
+- The separation between normal and hot pixels depends on the configuration. Counting pixels
+  between 10 and 20 times the median (above normal, but not masked):
+  - OFF = -10: none in 10 of 12 configurations, one pixel in the other two (both FO = 35,
+    HPF = 60, `low_dolp`). The masked pixels there were 100–350 times the median.
+  - OFF = -20: at most two pixels per set; the weakest masked pixel per set ranged from about 36
+    to about 6,000 times the median, below 100 times in several FO = 0 and 35 configurations.
+  - OFF = -30: 1–7 pixels per set, and some masked pixels were only 20–30 times the median.
+
+A single hot pixel in an 8x8 patch contributes far more events than the other 63 pixels
+combined, so without masking it determines that patch's `c1`. `HOT_PIXEL_FACTOR = 20` in
+`eval_bias_configs.py` lies in a wide gap for most OFF = -10 and -20 configurations; at OFF = -30
+there is no gap, and the exact value changes which pixels are masked.
 
 ### The SDK needs its own environment
 
 The SDK is installed under `C:\Program Files\Prophesee` and is not importable from the base conda
 environment: `import metavision_core` succeeds, but `metavision_core.event_io` fails on a missing
 `metavision_sdk_base_paths_internal`. The `events2pol` conda environment
-(`C:\Users\oddly\.conda\envs\events2pol`) imports it correctly. Scripts that do not need the SDK
-(`register.py`, and the pure-analysis functions in `eval_bias_configs.py`) run anywhere.
+(`C:\Users\oddly\.conda\envs\events2pol`) imports it correctly. `register.py` does not need the
+SDK and runs anywhere; `eval_bias_configs.py` imports it only inside
+`load_raw_events_in_boxes()`, so its analysis functions can be imported without it.

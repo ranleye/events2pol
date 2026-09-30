@@ -284,7 +284,8 @@ def _mutual_information(a, b, bins=MI_HISTOGRAM_BINS):
     return float(np.sum(pxy[nzs] * np.log(pxy[nzs] / px_py[nzs])))
 
 
-def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
+def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
+                  min_crop_h=None, max_crop_h=None, num_heights=20):
     """
     Searches (crop_height, center_x, center_y) to maximize mutual information (MI, see
     _mutual_information()) between a resized crop of gt_reference_full and event_heatmap, scored
@@ -297,13 +298,23 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
     gradient-free continuous refinement (Powell) from the best coarse point, for sub-pixel
     precision.
 
+    Args:
+        -   min_crop_h, max_crop_h: Crop height search range, in gt_reference_full pixels. None
+            uses MIN_CROP_SCALE / MAX_CROP_SCALE, which are tuned for TARGET_HW. max_crop_h is
+            always clamped to the largest crop that fits inside gt_reference_full.
+        -   num_heights: Number of crop heights in the coarse grid
+
     Returns (crop_height, center_x, center_y, best_mi).
     """
     target_h, target_w = target_hw
     native_h, native_w = gt_reference_full.shape
 
-    min_crop_h = target_h * MIN_CROP_SCALE
-    max_crop_h = min(native_h * MAX_CROP_SCALE, native_w * target_h / target_w)
+    if min_crop_h is None:
+        min_crop_h = target_h * MIN_CROP_SCALE
+    if max_crop_h is None:
+        max_crop_h = native_h * MAX_CROP_SCALE
+    # Largest crop whose width (locked to target_hw's aspect ratio) and height both fit.
+    max_crop_h = min(max_crop_h, native_h, native_w * target_h / target_w)
     if min_crop_h >= max_crop_h:
         raise ValueError(f"Minimum crop height is greater than or equal to maximum crop height (min_crop_h: {min_crop_h:.3f}, max_crop_h: {max_crop_h:.3f}).\nPlease give a larger range.")
 
@@ -320,7 +331,7 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW):
     # valid center positions.
     best_score = -1.0
     best_params = (float(min_crop_h), native_w / 2.0, native_h / 2.0)
-    for crop_h in np.linspace(min_crop_h, max_crop_h, 20):
+    for crop_h in np.linspace(min_crop_h, max_crop_h, num_heights):
         crop_w = crop_h * target_w / target_h
         cx_range = np.linspace(crop_w / 2.0, native_w - crop_w / 2.0, 16)
         cy_range = np.linspace(crop_h / 2.0, native_h - crop_h / 2.0, 16)
@@ -396,7 +407,8 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
     plt.close(fig)
 
 def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix="", *,
-                          gt_reference_full, crop_height, center_x, center_y, target_hw=TARGET_HW):
+                          gt_reference_full, crop_height, center_x, center_y, target_hw=TARGET_HW,
+                          reference_label="Intensity"):
     """
     Saves a 2x4 grid: top row is the full-size GT reference image (DoLP or intensity -- see
     reference_label and --registration_target in main()) with the registered crop region
@@ -412,8 +424,6 @@ def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=
     registration parameters (see register_crop()) needed to draw the crop-region rectangle.
     reference_label names the GT reference channel (e.g. "DoLP" or "Intensity") for titles/labels.
     """
-    reference_label = "Intensity"
-    
     event_heatmap_denoised = median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE)
     mi_score = _mutual_information(gt_reference, event_heatmap_denoised)
     hgram, _, _ = np.histogram2d(gt_reference.ravel(), event_heatmap_denoised.ravel(), bins=MI_HISTOGRAM_BINS)
