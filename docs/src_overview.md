@@ -24,11 +24,11 @@ configuration.
 - The period starts at `utils.record_utils.START_ANGLE`. Recording, stage motion, and position
   logging are done by `utils.record_utils.record_angle_sweep()`, which pads the range by 10
   degrees on both sides, on a device from `utils.record_utils.open_biased_device()`.
-- Output goes to `I:/events2pol_data/orig_events/<name>` (`ORIG_EVENTS_ROOT`), with `--name`
-  required. The script raises `FileNotFoundError` if `ORIG_EVENTS_ROOT` does not exist and
-  `FileExistsError` if the `<name>` directory already exists, both before the stage or camera is
-  opened. A directory left by a failed recording has to be deleted by hand before the name can be
-  reused.
+- Output goes to `data/orig_events/<name>` (`ORIG_EVENTS_ROOT`, relative to the project root),
+  with `--name` required. `ORIG_EVENTS_ROOT` and any missing parent directories are created
+  automatically; the script raises `FileExistsError` if the `<name>` directory already exists,
+  before the stage or camera is opened. A directory left by a failed recording has to be deleted
+  by hand before the name can be reused.
 - The directory holds `rotation.raw`, `positions.npy`, `ts_samples.npy`, and `other_data.csv`
   (`num_periods = 1`), written by `utils.record_utils.save_recording_data()`. This is a sweep
   configuration directory without `static.raw`, so `eval_bias_configs.py` cannot process it.

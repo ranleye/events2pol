@@ -17,8 +17,8 @@ import os
 from events2pol.utils.record_utils import (
     START_ANGLE, record_angle_sweep, open_biased_device, save_recording_data)
 
-# Recordings are kept on the external HDD, one directory per recording.
-ORIG_EVENTS_ROOT = "I:/events2pol_data/orig_events"
+# Recordings are kept under the project's data directory, one subdirectory per recording.
+ORIG_EVENTS_ROOT = "data/orig_events"
 
 # Top-ranked configuration of the scene_b3 bias screening (E6 in docs/experiments.md).
 BIASES = {
@@ -33,9 +33,7 @@ BIASES = {
 MAX_RECORD_DURATION = 30.0
 
 def main(args):
-    # Checked before any hardware is touched, so a missing HDD or a name collision fails at once.
-    if not os.path.isdir(ORIG_EVENTS_ROOT):
-        raise FileNotFoundError(f"'{ORIG_EVENTS_ROOT}' not found. Is the HDD connected?")
+    # Checked before any hardware is touched, so a name collision fails at once.
     recording_dir = os.path.join(ORIG_EVENTS_ROOT, args.name)
     if os.path.exists(recording_dir):
         raise FileExistsError(f"'{recording_dir}' already exists. Choose another name.")
