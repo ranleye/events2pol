@@ -219,8 +219,15 @@ Functions for reading FLIR polarization captures.
 
 ### `events2pol/utils/read_aop.py` — Complete
 Module-level script with no functions. Computes AoP for one hardcoded FLIR capture, prints the
-mean AoP over a hardcoded ROI using double-angle averaging, saves the AoP array as `.npy`, and
-plots it with the ROI marked.
+mean AoP over a square ROI using double-angle averaging, saves the AoP array as `.npy`, and plots
+it with the ROI marked.
+
+- The ROI is a square of side `roi_side` pixels (hardcoded, default 60). Its top-left origin is
+  not hardcoded: a matplotlib window opens first, showing the AoP image, and the user picks the
+  origin by clicking. Left-click places/moves a preview rectangle of side `roi_side` at the
+  clicked point; right-click hides it (undo); pressing Enter (or middle-click) confirms the last
+  left-click as the origin and closes the window. The final visualization (saved to
+  `FLIR_images/`) draws the resulting ROI as a rectangle on the full AoP image.
 
 ### `events2pol/temp_find_lowest_dolp_region.py` — Complete
 Sweeps an 8x8 window across the DoLP image of a hardcoded FLIR capture and prints the
