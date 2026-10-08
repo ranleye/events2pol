@@ -14,7 +14,7 @@ import argparse
 import gc
 import os
 
-from events2pol.sweep_bias_configs import (
+from events2pol.utils.record_utils import (
     START_ANGLE, record_angle_sweep, open_biased_device, save_recording_data)
 
 # Recordings are kept on the external HDD, one directory per recording.

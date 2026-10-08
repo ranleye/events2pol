@@ -21,16 +21,16 @@ configuration.
 
 - Biases are the module constant `BIASES`, -10/-10/-35/0 (OFF/ON/FO/HPF), the top-ranked
   configuration of E6 in [experiments.md](experiments.md). There are no bias arguments.
-- The period starts at `sweep_bias_configs.START_ANGLE`. Recording, stage motion, and position
-  logging are done by `sweep_bias_configs.record_angle_sweep()`, which pads the range by 10
-  degrees on both sides, on a device from `sweep_bias_configs.open_biased_device()`.
+- The period starts at `utils.record_utils.START_ANGLE`. Recording, stage motion, and position
+  logging are done by `utils.record_utils.record_angle_sweep()`, which pads the range by 10
+  degrees on both sides, on a device from `utils.record_utils.open_biased_device()`.
 - Output goes to `I:/events2pol_data/orig_events/<name>` (`ORIG_EVENTS_ROOT`), with `--name`
   required. The script raises `FileNotFoundError` if `ORIG_EVENTS_ROOT` does not exist and
   `FileExistsError` if the `<name>` directory already exists, both before the stage or camera is
   opened. A directory left by a failed recording has to be deleted by hand before the name can be
   reused.
 - The directory holds `rotation.raw`, `positions.npy`, `ts_samples.npy`, and `other_data.csv`
-  (`num_periods = 1`), written by `sweep_bias_configs.save_recording_data()`. This is a sweep
+  (`num_periods = 1`), written by `utils.record_utils.save_recording_data()`. This is a sweep
   configuration directory without `static.raw`, so `eval_bias_configs.py` cannot process it.
 - `MAX_RECORD_DURATION` (30 s) is only a safety timeout; the recording stops when the stage stops.
 
@@ -49,9 +49,11 @@ Records a grid of bias configurations in one run.
   number of periods, and the four bias values).
 - The bias values appear both in the directory name and in the csv, so a configuration can be
   identified without parsing a path.
-- The start angle is the module constant `START_ANGLE` (51.15 degrees). `save_recording_data()`
-  writes `positions.npy`, `ts_samples.npy`, and then `other_data.csv`. Both are also used by
-  `record_sweep.py`.
+- The start angle, and the recording/saving machinery itself (`record_events()`,
+  `record_angle_sweep()`, `open_biased_device()`, `save_recording_data()`), live in
+  `utils/record_utils.py`, shared with `record_sweep.py`; this module only imports them. What
+  stays here is sweep-specific: the configuration grid, the pause/resume mechanics, and the
+  per-configuration directory bookkeeping below.
 - Each configuration's recording and saving is wrapped so that a failure skips only that
   configuration. `KeyboardInterrupt` is re-raised, so Ctrl-C ends the whole sweep.
 - Progress is printed as `[n/total]` per configuration.
@@ -77,14 +79,33 @@ Only the filenames this script writes are removed.
 `--name` is required. Pressing Q or Escape ends only the recording in progress; the sweep
 continues to the next configuration.
 
-**One device per recording (load-bearing, macOS).** `open_biased_device()` opens a fresh HAL
-device (`initiate_device("")`) for every recording rather than sharing one device across the
-sweep. `EventsIterator.from_device()` may only be constructed once per device for the life of the
-process — a second call on an already-used device segfaults natively inside metavision_hal's live
-decode path (reproduced and confirmed via the macOS crash report's backtrace: a dangling/null
-pointer left behind by the first iterator's torn-down state; `far: 0x8`). Biases do not survive a
-device close/reopen — confirmed to reset to the factory default of 0 — so `open_biased_device()`
-re-applies them immediately after opening.
+### `events2pol/utils/record_utils.py` — Complete
+Recording machinery shared by `record_sweep.py` and `sweep_bias_configs.py`: event capture, stage
+motion, position/timestamp logging, bias control, and saving the non-event recording outputs.
+
+- `START_ANGLE` (51.15 degrees): the LP angle at the start of the first recorded period. Used by
+  both callers.
+- `record_angle_sweep()` runs one padded angle sweep: `angle_sweep()` drives the stage to the end
+  angle on a background thread, `log_positions()` polls `stage.status['position']` on another,
+  and `record_events()` runs on the calling thread (see below), all synchronized by two
+  `threading.Event`s (`recording_started`, `stopped_moving`). Returns the logged positions and
+  the `ts_samples` ((host_time, last_event_ts_us) pairs) `record_events()` filled in.
+- `record_events()` opens an `MTWindow`/`PeriodicFrameGenerationAlgorithm` preview, logs raw data
+  to `log_path`, and stops on a timeout, a window close, Q/Escape, or `stopped_moving` being set
+  externally. Must run on the real main thread on macOS (Cocoa GUI calls from a background thread
+  hard-crash); callers invoke it directly rather than via `threading.Thread`.
+- `set_biases()` applies any of the four bias values that aren't left `None`.
+- `open_biased_device()` opens a fresh HAL device (`initiate_device("")`) and applies
+  `set_biases()` to it. **One device per recording is load-bearing (macOS):**
+  `EventsIterator.from_device()` may only be constructed once per device for the life of the
+  process — a second call on an already-used device segfaults natively inside metavision_hal's
+  live decode path (reproduced and confirmed via the macOS crash report's backtrace: a
+  dangling/null pointer left behind by the first iterator's torn-down state; `far: 0x8`). Biases
+  also do not survive a device close/reopen — confirmed to reset to the factory default of 0 — so
+  `open_biased_device()` re-applies them immediately after opening.
+- `save_recording_data()` writes `positions.npy`, `ts_samples.npy`, and then `other_data.csv`
+  (given by the caller as a dict) into a configuration directory. `other_data.csv` being written
+  last is what makes it usable as `sweep_bias_configs.py`'s completion marker.
 
 ### `events2pol/temp_record.py` — Complete
 Single manual recording with bias arguments and a duration argument. Also captures the
