@@ -251,10 +251,29 @@ Trains `UNet_v2`.
 - `plot_grad_flow()` writes per-layer average-gradient plots during training.
 
 ### `events2pol/eval.py` — Complete
-Evaluates a checkpoint against the test set. Reports RMSE, SSIM, and PSNR for DoLP and MAE for
-AoP, and writes prediction-versus-ground-truth visualizations including difference images. AoP
-is recovered as `0.5 * atan2(sin, cos)` for both prediction and GT, giving mod-pi symmetric
-angular error.
+Evaluates a checkpoint against the test set and writes `eval_results.csv` (one row per scene) and
+prediction-versus-ground-truth visualizations including difference images. AoP is recovered as
+`0.5 * atan2(sin, cos)` for both prediction and GT, giving mod-pi symmetric angular error.
+
+- DoLP metrics, over all pixels: RMSE, SSIM, PSNR, and MAE.
+- AoP metrics, in degrees: mean circular error (`mce_aop_*`) and median circular error
+  (`median_ce_aop_*`). `_raw` uses all pixels; `_masked` uses pixels where GT DoLP is greater
+  than `--dolp_threshold` (default 0.05). A masked metric is `NaN` if no pixel passes.
+- Visualization: with `--mask` (default; `--no-mask` disables), pixels at or below the threshold
+  are fully transparent in the AoP images. GT AoP and the AoP difference image are masked by GT
+  DoLP; predicted AoP is masked by predicted DoLP. The AoP images are plotted in radians.
+- Metric functions are imported from `utils/eval_utils.py`.
+
+### `events2pol/utils/eval_utils.py` — Complete
+Metric and display functions used by `eval.py`. Masks are boolean arrays; a masked metric with no
+selected pixels returns `NaN`.
+
+- `rmse()`, `psnr()` (`max_val` default 1.0), `mae()`: standard image metrics over all pixels.
+- `mce()` and `median_ce()`: mean and median circular error between two AoP images in radians
+  with period pi, with an optional mask. Per pixel the error is `min(|a - b|, pi - |a - b|)`
+  (`_circular_diff()`), which assumes both inputs lie in the same interval of width pi. Returns
+  radians.
+- `shift_aop_range()`: maps AoP from `[-pi/2, pi/2]` to `[0, pi)` for display.
 
 ### `events2pol/infer_and_visualize.py` — Complete
 Runs a checkpoint on a single cropped V2E-schema `.hdf5` file and writes a DoLP/AoP
