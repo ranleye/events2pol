@@ -16,6 +16,12 @@ and the main takeaways. Planned experiments are at the end. Code and theory are 
   removed and three squares of lower DoLP in front of it.
 - Where an experiment used a temporary analysis script, the script is not in the repository and
   the procedure is described in enough detail to rewrite it.
+- E10 and E11 (`indoor_50` dataset quality checks) were instead run on macOS, from the repository
+  root in bash/zsh, with `openeb-5.3.0/build/utils/scripts/setup_env.sh` and `.venv-metavision`
+  sourced/activated (see project `CLAUDE.md`), not the Windows/PowerShell/conda setup above.
+  `indoor_50` is a 50-scene dataset (`data/indoor_50_events/scene_I<N>/`,
+  `data/indoor_50_gt/scene_I<N>.h5`) of static indoor scenes, EVK4 and FLIR mounted 2-3 inches
+  apart, about 6-7 ft from the scene.
 
 ---
 
@@ -340,6 +346,120 @@ are reported. The noise-corrected medians equal the csv column `threshold_ratio_
 
 **Reproducible:** from `data/bias_eval/scene_b3_masked/arrays/`; the analysis script was
 temporary.
+
+### E10. GT duplicate-frame check on `indoor_50` (2026-10-15)
+
+**Question.** Does the FLIR capture have a frame-grab bug producing duplicate frames among the 25
+captured per scene?
+
+**Procedure.** `check_gt_duplicates.py` (src_overview.md) over all 50 scenes: hash each frame's
+bytes, confirm any hash match with `np.array_equal`, and check `camera/timestamp` for
+duplicates/non-monotonicity. Verified against a deliberately planted duplicate (copied frame 0 into
+frame 5 of a throwaway copy of one `.h5`) before trusting a "zero found" result on the real data --
+confirmed caught correctly.
+```
+python3 src/events2pol/check_gt_duplicates.py --gt-dir data/indoor_50_gt \
+    --output-dir data/indoor_50_qc/gt_duplicates
+```
+No Metavision SDK needed; runs in the plain system Python.
+
+**Result.** Zero duplicate frames and zero duplicate/non-monotonic timestamps across all 50 scenes
+x 25 frames. `max_plateau_frac` (fraction of a frame's pixels sitting at that frame's own max
+value, a clipping signal) about 2e-7 everywhere -- no saturation.
+
+**Takeaways.** The GT capture side of `indoor_50` has no detected frame-grab issues. Passes.
+
+**Reproducible:** yes, with the command above.
+
+### E11. Registration quality assessment on `indoor_50` (2026-10-15, in progress)
+
+**Question.** Does the 2-3 inch baseline between the EVK4 and the FLIR camera produce noticeable
+parallax/misregistration at this scene distance (about 6-7 ft), and if so, does it mean separate
+scenes need independent registrations rather than one shared mapping?
+
+**Procedure, in the order tried:**
+1. `check_registration.py` (src_overview.md) over all 50 scenes, registering each scene's own
+   event heatmap (full sensor, first period only) against its own GT **intensity**, denoised
+   heatmap, `--min-scale 0.6 --max-scale 0.85` (validated by hand: `show_registration_images.py`
+   on scene_I1 gave a heatmap/GT size ratio of 1.25-1.55 for a shared object, i.e. scale
+   (GT px/sensor px) = 1/ratio = 0.645-0.80), default grid (5 heights x 16 positions).
+2. 7 of 50 scenes landed at the scale search boundary (`at_bound`): scenes I10, I12, I13, I14,
+   I21, I37, I42. Visually confirmed via `<scene>_comparison.png`: several (e.g. I13) registered a
+   crop with no relation to the event heatmap's actual content.
+3. Reran those 7 (+ I50, separately flagged as an outlier by `dev_from_clean_median_px`) with a
+   denser grid. Full density (15 heights x 32 positions) fixed scene_I12 but cost about 10x more
+   time per scene (confirmed the coarse grid's resize+MI-score loop, not `.raw` decoding, is the
+   per-scene cost driver -- see `apply_shared_registration.py` in src_overview.md); dialed back to
+   10x20 for the rest. Outcome: I12, I42, I50 fully fixed; I21, I37 still `at_bound` but visually
+   plausible; I10, I13, I14 still clearly wrong (e.g. I10 matched entirely unrelated content).
+4. Computed the dataset-wide median registration (scale=0.6971, crop_height=501.90,
+   center=(645.56, 558.69)) over the 47 trusted scenes (excluding I10, I13, I14) and rendered it
+   onto every scene with `apply_shared_registration.py` (no search, fixed mapping). For I16 and
+   I50 this shared mapping visually looked better than their own independent per-scene fits.
+5. Visual review of the dataset-wide shared mapping found a systematic issue: scenes I1-I15 are
+   consistently offset in x relative to I17-I50 (I16 ambiguous). Quantified from the per-scene
+   fits (excluding I10/I13/I14/I21/I37, still-unresolved): `center_x` median 603.15 (I1-I15, n=12)
+   vs. 649.79 (I17-I50, n=32), a 46.6 GT px gap in a consistent direction; `scale` (0.6769 vs.
+   0.6989) and `center_y` (564.84 vs. 555.45) close between the two groups and within each group's
+   own spread. The camera mount was in fact physically readjusted at least once during collection
+   (confirmed with the person who collected it), consistent with this being a real x-translation
+   shift between (at least) two mount configurations rather than registration noise.
+6. Rendered two group-specific shared mappings (group A = I1-I15: crop_height=487.39,
+   center=(603.15, 564.84); group B = I16-I50: crop_height=503.21, center=(649.79, 555.45)) with
+   `apply_shared_registration.py`. Visual review still found inconsistencies within each group
+   (event heatmaps appearing shifted left or right of the GT crop by varying amounts, not
+   explained by the two-cluster offset alone) -- suspected cause: parallax, i.e. true disparity
+   that depends on each scene's own depth content, which no single per-group rigid mapping can
+   correct for.
+7. Current best approach (not yet concluded): independent per-scene registration as in step 1, but
+   against GT **DoLP** instead of intensity, and with heatmap denoising disabled
+   (`--no-denoise-heatmap`, added to `register_crop()`/`save_comparison_plot()` specifically for
+   this test -- MI scored against the raw event heatmap rather than its median-filtered version).
+   Same scale range and default grid density as step 1.
+   ```
+   python -m events2pol.check_registration --events-dir data/indoor_50_events \
+       --gt-dir data/indoor_50_gt --output-dir data/indoor_50_qc/registration_dolp_no_denoise \
+       --min-scale 0.6 --max-scale 0.85 --reference-channel dolp --no-denoise-heatmap \
+       --scenes scene_I<N>   # looped per scene, since --scenes takes one glob
+   ```
+   Visual review of scenes I1-I25 (by the person who collected the data) judged this the best
+   result so far. I26-I50 were still being generated when this entry was last updated.
+
+**Result so far.** Not concluded. Open questions: whether DoLP + no-denoise per-scene registration
+(step 7) is good enough to use as-is across all 50 scenes once I26-I50 are reviewed; whether the
+remaining misalignment is genuinely parallax (untested directly -- would need the tiled/local
+registration check discussed but not yet built, splitting each scene into sub-regions and checking
+whether a single per-scene rigid mapping fits all of them equally well) or still partly a
+registration-search artifact; and what to do about I10/I13/I14, which never successfully registered
+under any approach tried so far.
+
+**Takeaways so far.**
+- `register.py`'s documented choice of intensity over DoLP as the default registration target (on
+  the stated rationale that intensity structure correlates better with event-count structure for
+  ordinary scenes) did not hold up on `indoor_50` -- DoLP performed better once the heatmap
+  denoising confound was also removed. Worth retesting on other scenes/datasets before generalizing
+  this back into the default.
+- A sparse coarse position grid (register.py's original hardcoded 16x16) can strand Powell's
+  refinement at the grid's own boundary rather than a real optimum; `num_positions` is now a
+  parameter specifically to test for and fix this, but it is expensive to raise (~10x runtime at
+  15x32) since the coarse grid's resize+MI evaluations, not `.raw` decoding, dominate per-scene
+  cost.
+- A single global per-scene registration search is not very robust on weak/ambiguous scenes --
+  several scenes converged to confidently-wrong fits (low MI, visually nonsensical) rather than
+  failing loudly, so a fitted result's plausibility needs a human visual check, not just whether
+  the search technically converged (`at_bound`/`mi` alone were not sufficient flags).
+- The camera mount being readjusted mid-collection produces a real, measurable cluster structure in
+  the per-scene registration fits (confirmed, not just suspected) -- but a simple two-cluster model
+  does not fully explain the remaining scene-to-scene inconsistency seen under either the
+  dataset-wide or the group-specific shared mapping, which is why registration was moved back to a
+  per-scene independent search (step 7) rather than any shared-mapping approach.
+
+**Reproducible:** `check_registration.py`/`apply_shared_registration.py`/
+`show_registration_images.py` commands above, with the same `--events-dir`/`--gt-dir`. The
+per-scene denser-grid reruns (step 3) and the median computations (steps 4, 6) used ad hoc Python
+snippets, not saved scripts; the exact fitted values are in this entry and in
+`data/indoor_50_qc/registration/registration_report.csv` (step 1) /
+`data/indoor_50_qc/registration_dolp_no_denoise/` (step 7, in progress).
 
 ---
 

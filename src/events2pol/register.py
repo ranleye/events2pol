@@ -285,24 +285,34 @@ def _mutual_information(a, b, bins=MI_HISTOGRAM_BINS):
 
 
 def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
-                  min_crop_h=None, max_crop_h=None, num_heights=20):
+                  min_crop_h=None, max_crop_h=None, num_heights=20, num_positions=16,
+                  denoise_heatmap=True):
     """
     Searches (crop_height, center_x, center_y) to maximize mutual information (MI, see
     _mutual_information()) between a resized crop of gt_reference_full and event_heatmap, scored
     directly on raw pixel/count values (no edge extraction). event_heatmap is median-filtered
-    (see MEDIAN_FILTER_SIZE) before scoring to strip hot/noisy pixels; gt_reference_full crops are
-    not, since it's a clean averaged camera capture. gt_reference_full is whatever full-res GT
-    channel registration is being scored against (currently GT intensity -- see main()); the
-    returned crop parameters are then applied to the actual DoLP/AoP channels separately via
-    apply_registration(). Two stages: coarse grid over the whole valid range, then a local
-    gradient-free continuous refinement (Powell) from the best coarse point, for sub-pixel
-    precision.
+    (see MEDIAN_FILTER_SIZE) before scoring to strip hot/noisy pixels, unless denoise_heatmap is
+    False; gt_reference_full crops are never filtered, since it's a clean averaged camera capture.
+    gt_reference_full is whatever full-res GT channel registration is being scored against
+    (currently GT intensity -- see main()); the returned crop parameters are then applied to the
+    actual DoLP/AoP channels separately via apply_registration(). Two stages: coarse grid over the
+    whole valid range, then a local gradient-free continuous refinement (Powell) from the best
+    coarse point, for sub-pixel precision.
 
     Args:
         -   min_crop_h, max_crop_h: Crop height search range, in gt_reference_full pixels. None
             uses MIN_CROP_SCALE / MAX_CROP_SCALE, which are tuned for TARGET_HW. max_crop_h is
             always clamped to the largest crop that fits inside gt_reference_full.
         -   num_heights: Number of crop heights in the coarse grid
+        -   num_positions: Number of center positions searched per axis (cx, cy) at each height
+            in the coarse grid. If the true optimum sits near a weak/ambiguous region of the MI
+            landscape, a sparse position grid can leave Powell's refinement starting from (and
+            unable to escape) a coarse point sitting right at the grid's own edge -- raising this
+            gives the coarse search, not just Powell, a chance to find the real optimum.
+        -   denoise_heatmap: If False, scores directly against the raw event_heatmap instead of
+            its median-filtered version -- for testing whether the denoising step itself is
+            distorting the registration (e.g. smoothing away real structure near object edges)
+            rather than just stripping impulsive noise.
 
     Returns (crop_height, center_x, center_y, best_mi).
     """
@@ -318,14 +328,15 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
     if min_crop_h >= max_crop_h:
         raise ValueError(f"Minimum crop height is greater than or equal to maximum crop height (min_crop_h: {min_crop_h:.3f}, max_crop_h: {max_crop_h:.3f}).\nPlease give a larger range.")
 
-    event_heatmap_denoised = median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE)
+    scored_heatmap = (median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE) if denoise_heatmap
+                      else event_heatmap)
 
     def score(params):
         crop_h, cx, cy = params
         candidate = _crop_and_resize(gt_reference_full, crop_h, cx, cy, target_hw)
         if candidate is None:
             return -1.0
-        return _mutual_information(candidate, event_heatmap_denoised)
+        return _mutual_information(candidate, scored_heatmap)
 
     # Coarse grid: sweep crop height (i.e. scale), and at each height sweep a coarse grid of
     # valid center positions.
@@ -333,8 +344,8 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
     best_params = (float(min_crop_h), native_w / 2.0, native_h / 2.0)
     for crop_h in np.linspace(min_crop_h, max_crop_h, num_heights):
         crop_w = crop_h * target_w / target_h
-        cx_range = np.linspace(crop_w / 2.0, native_w - crop_w / 2.0, 16)
-        cy_range = np.linspace(crop_h / 2.0, native_h - crop_h / 2.0, 16)
+        cx_range = np.linspace(crop_w / 2.0, native_w - crop_w / 2.0, num_positions)
+        cy_range = np.linspace(crop_h / 2.0, native_h - crop_h / 2.0, num_positions)
         for cx in cx_range:
             for cy in cy_range:
                 s = score((crop_h, cx, cy))
@@ -408,13 +419,14 @@ def save_visualization(dolp, aop_rad, output_path, title_suffix=""):
 
 def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix="", *,
                           gt_reference_full, crop_height, center_x, center_y, target_hw=TARGET_HW,
-                          reference_label="Intensity"):
+                          reference_label="Intensity", denoise_heatmap=True):
     """
     Saves a 2x4 grid: top row is the full-size GT reference image (DoLP or intensity -- see
     reference_label and --registration_target in main()) with the registered crop region
-    outlined, the registered crop itself, the raw event-count heatmap, and the median-filtered
-    event heatmap actually used for scoring (see MEDIAN_FILTER_SIZE); bottom-left is the 2D joint
-    histogram of the registered crop vs. the denoised heatmap's pixel-intensity pairs
+    outlined, the registered crop itself, the raw event-count heatmap, and the heatmap actually
+    used for scoring (median-filtered, see MEDIAN_FILTER_SIZE, unless denoise_heatmap is False, in
+    which case this is the same raw heatmap scored directly -- see register_crop()); bottom-left is
+    the 2D joint histogram of the registered crop vs. that scored heatmap's pixel-intensity pairs
     (log1p-scaled counts) -- i.e. what registration actually compares via mutual information --
     and bottom-second-from-left reports the numeric MI score. A tight/structured joint histogram
     indicates strong statistical dependency (good alignment); a diffuse/uniform one indicates
@@ -423,10 +435,14 @@ def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=
     gt_reference_full, crop_height, center_x, center_y are the full-size image and winning
     registration parameters (see register_crop()) needed to draw the crop-region rectangle.
     reference_label names the GT reference channel (e.g. "DoLP" or "Intensity") for titles/labels.
+    denoise_heatmap must match whatever register_crop() was actually called with, so the displayed
+    MI score and joint histogram reflect what the search optimized.
     """
-    event_heatmap_denoised = median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE)
-    mi_score = _mutual_information(gt_reference, event_heatmap_denoised)
-    hgram, _, _ = np.histogram2d(gt_reference.ravel(), event_heatmap_denoised.ravel(), bins=MI_HISTOGRAM_BINS)
+    scored_label = "denoised" if denoise_heatmap else "raw"
+    scored_heatmap = (median_filter(event_heatmap, size=MEDIAN_FILTER_SIZE) if denoise_heatmap
+                      else event_heatmap)
+    mi_score = _mutual_information(gt_reference, scored_heatmap)
+    hgram, _, _ = np.histogram2d(gt_reference.ravel(), scored_heatmap.ravel(), bins=MI_HISTOGRAM_BINS)
 
     target_h, target_w = target_hw
     crop_w = crop_height * target_w / target_h
@@ -451,9 +467,9 @@ def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=
     axes[0, 2].set_title(f"Event heatmap{title_suffix}")
     axes[0, 2].axis("off")
 
-    im02 = axes[0, 3].imshow(event_heatmap_denoised, cmap="viridis", vmin=0, vmax=1)
+    im02 = axes[0, 3].imshow(scored_heatmap, cmap="viridis", vmin=0, vmax=1)
     fig.colorbar(im02, ax=axes[0, 3], label="Event count (log1p, normalized)")
-    axes[0, 3].set_title(f"Event heatmap (denoised){title_suffix}")
+    axes[0, 3].set_title(f"Event heatmap ({scored_label}){title_suffix}")
     axes[0, 3].axis("off")
 
     im10 = axes[1, 0].imshow(
@@ -461,7 +477,7 @@ def save_comparison_plot(gt_reference, event_heatmap, output_path, title_suffix=
     )
     fig.colorbar(im10, ax=axes[1, 0], label="log(1 + joint count)")
     axes[1, 0].set_xlabel(f"GT {reference_label}")
-    axes[1, 0].set_ylabel("Event heatmap (denoised)")
+    axes[1, 0].set_ylabel(f"Event heatmap ({scored_label})")
     axes[1, 0].set_title("Joint histogram (what MI compares)")
 
     axes[1, 1].axis("off")

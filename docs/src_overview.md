@@ -174,6 +174,13 @@ Registers FLIR polarization ground truth to the event data's field of view.
   `MAX_CROP_SCALE`, which are tuned for `TARGET_HW`. `max_crop_h` is always clamped to the
   largest box that fits inside the GT frame. `save_comparison_plot()` takes a `reference_label`
   for its titles (default `"Intensity"`). Both are used by `register_sweep.py`.
+- `register_crop()` also takes `num_positions` (default 16, the position-grid resolution per axis
+  at each coarse-grid height -- previously hardcoded) and `denoise_heatmap` (default `True`): with
+  `False`, MI is scored against the raw event heatmap instead of its median-filtered version, to
+  test whether the denoising step itself distorts the fit rather than just stripping impulsive
+  noise (see `check_registration.py` below). `save_comparison_plot()` takes the same
+  `denoise_heatmap` flag, which must match whatever `register_crop()` was called with so the
+  displayed MI score and joint histogram reflect what the search actually optimized.
 - Multiple bias variants of the same scene are registered independently, then reconciled to one
   per-scene registration by taking the median of each parameter.
 - Outputs per scene: `{scene}.npy` (shape `(2, H, W)` `float32`, channel 0 DoLP, channel 1 AoP),
@@ -253,6 +260,100 @@ it with the ROI marked.
 ### `events2pol/temp_find_lowest_dolp_region.py` — Complete
 Sweeps an 8x8 window across the DoLP image of a hardcoded FLIR capture and prints the
 coordinates of the window with the lowest mean DoLP. Used to select low-DoLP reference patches.
+
+---
+
+## Dataset quality checks (`indoor_50`)
+
+Scripts written to assess a newly collected 50-scene dataset (`data/indoor_50_events/scene_I<N>/`,
+`data/indoor_50_gt/scene_I<N>.h5`) before committing it to the training-data-prep pipeline: an EVK4
+and a FLIR polarization camera mounted 2-3 inches apart, imaging static indoor scenes about 6-7 ft
+away. `scene_I<N>/` holds raw, unconverted EVT3 recordings in `record_sweep.py`'s single-period
+layout (`rotation.raw`, `positions.npy`, `ts_samples.npy`, `other_data.csv`), not yet in the flat
+V2E `.hdf5` schema -- these scripts read `.raw` directly, so none of them perform or require a
+`.raw`-to-`.hdf5` conversion. Outputs live under `data/indoor_50_qc/`. Full investigation recorded
+as E10/E11 in [experiments.md](experiments.md).
+
+### `events2pol/check_registration.py` — Complete
+Registers each scene's own FLIR GT capture to its own raw EVT3 recording at full sensor resolution
+(1280x720), independently per scene -- the opposite shape from `register_sweep.py` (one GT shared
+across many bias configs of one scene, reduced via a cross-config median): here it's one scene, one
+recording, one own GT, no variants. Reuses `register_sweep.py`'s `first_period_counts()` /
+`heatmap_from_counts()` (first-period-only heatmap, correctly excluding the sweep's padding) and
+`register.py`'s `load_and_average_gt()` / `register_crop()` / `save_comparison_plot()` directly;
+`--min-scale`/`--max-scale` (GT px per sensor px) are required, same convention as
+`register_sweep.py`, since `register.py`'s own default search range is tuned for its 480x640
+training crop, not full sensor. Needs the Metavision SDK (`.venv-metavision` + OpenEB
+`setup_env.sh`).
+
+- `--reference-channel` (`intensity`, default, or `dolp`): which GT channel to register against.
+  Intensity is `register.py`'s own documented default rationale (event-count structure correlates
+  with intensity structure better than DoLP for ordinary scenes); DoLP is a fallback, found to
+  register noticeably better than intensity on this dataset once combined with
+  `--no-denoise-heatmap` (E11).
+- `--no-denoise-heatmap`: scores MI against the raw event heatmap instead of the median-filtered
+  version `register_crop()` uses by default (see `register.py` above) -- tests whether the
+  denoising itself was distorting the fit.
+- `--num-positions`: position-grid density per axis in the coarse search (see `register.py`
+  above). Raising it (along with `--num-scales`) fixed several scenes whose fit was landing
+  exactly on the default 16x16 grid's own boundary rather than a real optimum -- but at a steep
+  cost: dropping from the default (5 heights x 16 positions = 1,280 coarse evaluations/scene) to
+  15x32 (15,360 evaluations/scene) took roughly 10x longer per scene, since each coarse evaluation
+  resizes the full GT image and rescoring is the dominant per-scene cost, not reading the `.raw`
+  file (confirmed by `apply_shared_registration.py` below, which skips the search entirely and
+  runs in seconds per scene).
+- Cross-scene consistency check: since the camera mount can be physically readjusted between
+  recording sessions (unlike `register_sweep.py`'s case, where one mount setting covers the whole
+  sweep), a single global median/spread across all scenes isn't assumed. Instead, `--clean-range`
+  names a scene-index range confirmed to share one fixed mount configuration; its spread (reusing
+  `register_sweep.py`'s `sensor_mapping()`/`np.ptp` formulas, aggregated across scenes rather than
+  bias configs) calibrates the expected natural scatter, and `--tolerance-px` flags scenes/jumps
+  that exceed it. In practice this undersold real cluster structure in the data (E11) and needs a
+  human look at `cross_scene_params.png`, not just the automated flag, to find the real boundary.
+- Output: `registration_report.csv` (one row per scene), `<scene>_comparison.png` per scene (off
+  via `--no-plot-comparison`), `cross_scene_params.png` (scale/center_x/center_y vs. scene index).
+
+### `events2pol/apply_shared_registration.py` — Complete
+Applies one fixed `(crop_height, center_x, center_y)` mapping -- typically a median computed from
+several independently-registered scenes -- to every scene's own GT and event heatmap, with no
+per-scene search at all, and saves a comparison plot for each. For visually checking whether scenes
+can share one registration (justified when the mount doesn't change between them) rather than each
+needing its own independent fit. Reuses the same functions `check_registration.py` does, minus
+`register_crop()` itself. Needs the Metavision SDK.
+
+### `events2pol/show_registration_images.py` — Complete
+Interactively displays one scene's full-size GT intensity and full-sensor event heatmap, one after
+the other (`plt.show()`, real display required), so their pixel coordinates can be read off the
+matplotlib toolbar by hovering -- for manually estimating the registration scale (GT px per sensor
+px) between two corresponding features, to narrow `check_registration.py`'s search range before
+running it. Needs the Metavision SDK and a real, non-headless display.
+
+### `events2pol/check_gt_duplicates.py` — Complete
+Checks each scene's FLIR GT capture for a frame-grab bug: duplicate raw frames among the 25
+captured per scene, duplicate/non-monotonic frame timestamps, and clipped (saturated) frames.
+
+- Duplicate detection: hashes each frame's bytes (cheap candidate match), then confirms any hash
+  match with `np.array_equal` (defensive against a hash collision). Verified against a deliberately
+  planted duplicate before trusting a "zero found" result on the real data.
+- Saturation check is self-referential (fraction of pixels sitting at a frame's own max value, a
+  clipping signal regardless of the sensor's actual bit depth, which isn't documented anywhere in
+  this repo) rather than a fixed absolute threshold -- informational only, no pass/fail cutoff.
+- Zero Metavision SDK dependency, same as `register.py`'s own design -- plain h5py/numpy, runs in
+  the system Python.
+- Output: `gt_duplicate_report.csv`, one row per scene.
+
+### `events2pol/check_recording_health.py` — Complete
+Per-scene sanity check for the raw rotation recordings: did the stage sweep its intended angular
+range, and did the event rate stay sane over the *whole* recording (not just the first-period
+window `check_registration.py`'s registration uses)? Reuses `temp_bias_sweep_sanity_check.py`'s
+`pos_to_vel()` and stepper-count-to-angle constants directly, batched across scenes with plots
+saved to disk rather than one interactive `plt.show()` run. Needs the Metavision SDK.
+
+- Flags `rate_exceeded` (max event rate >= 1e8, same threshold `temp_bias_sweep_sanity_check.py`
+  already prints a warning on) and `range_short` (angular range covered falls short of
+  `num_periods * 180` degrees, with slack for the sweep's padding).
+- Output: `recording_health_report.csv`, one row per scene, plus `<scene>_ang_pos.png` /
+  `<scene>_ang_vel.png` per scene.
 
 ---
 
