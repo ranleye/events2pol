@@ -5,13 +5,13 @@ from matplotlib.patches import Rectangle
 from pathlib import Path
 
 subfolder = Path("FLIR_images")
-filename = "calib_oct_126_8.png"
+filename = "calib_10_21_126_9.png"
 
 subfolder.mkdir(parents=True, exist_ok=True)
 file_path = subfolder / filename
 
-h5_path = 'data/gt_raw/FLIR Mono Polarization/calib_oct_126_8.h5'  #set this to your capture
-roi_side = 60  # square ROI side length, in pixels (sensor-image resolution is (H,W) = (1024, 1224))
+h5_path = 'data/gt_raw/FLIR Mono Polarization/calib_10_21_126_9.h5'  #set this to your capture
+roi_side = 40  # square ROI side length, in pixels (sensor-image resolution is (H,W) = (1024, 1224))
 
 # Read frame from h5 file (assuming h5 consists of single frame)
 with h5py.File(h5_path, "r") as f:

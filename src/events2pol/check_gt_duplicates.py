@@ -133,8 +133,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description="Checks each scene's FLIR GT capture for duplicate/suspicious frames.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--gt-dir', default='data/indoor_50_gt', help='Directory of FLIR .h5 captures')
-    parser.add_argument('--output-dir', default='data/indoor_50_qc/gt_duplicates',
+    parser.add_argument('--gt-dir', default='data/indoor_50/indoor_50_gt', help='Directory of FLIR .h5 captures')
+    parser.add_argument('--output-dir', default='data/indoor_50/gt_duplicates',
                         help='Directory for the output report')
     parser.add_argument('--scenes', default='*', help='Glob pattern (without .h5) selecting scenes')
     main(parser.parse_args())

@@ -19,9 +19,10 @@ and the main takeaways. Planned experiments are at the end. Code and theory are 
 - E10 and E11 (`indoor_50` dataset quality checks) were instead run on macOS, from the repository
   root in bash/zsh, with `openeb-5.3.0/build/utils/scripts/setup_env.sh` and `.venv-metavision`
   sourced/activated (see project `CLAUDE.md`), not the Windows/PowerShell/conda setup above.
-  `indoor_50` is a 50-scene dataset (`data/indoor_50_events/scene_I<N>/`,
-  `data/indoor_50_gt/scene_I<N>.h5`) of static indoor scenes, EVK4 and FLIR mounted 2-3 inches
-  apart, about 6-7 ft from the scene.
+  `indoor_50` is a 50-scene dataset (`data/indoor_50/indoor_50_events/scene_I<N>/`,
+  `data/indoor_50/indoor_50_gt/scene_I<N>.h5`, as curated at the end of E11 -- see
+  `src_overview.md`'s "Dataset quality checks" section for the full layout) of static indoor
+  scenes, EVK4 and FLIR mounted 2-3 inches apart, about 6-7 ft from the scene.
 
 ---
 
@@ -358,8 +359,8 @@ duplicates/non-monotonicity. Verified against a deliberately planted duplicate (
 frame 5 of a throwaway copy of one `.h5`) before trusting a "zero found" result on the real data --
 confirmed caught correctly.
 ```
-python3 src/events2pol/check_gt_duplicates.py --gt-dir data/indoor_50_gt \
-    --output-dir data/indoor_50_qc/gt_duplicates
+python3 src/events2pol/check_gt_duplicates.py --gt-dir data/indoor_50/indoor_50_gt \
+    --output-dir data/indoor_50/gt_duplicates
 ```
 No Metavision SDK needed; runs in the plain system Python.
 
@@ -369,9 +370,11 @@ value, a clipping signal) about 2e-7 everywhere -- no saturation.
 
 **Takeaways.** The GT capture side of `indoor_50` has no detected frame-grab issues. Passes.
 
-**Reproducible:** yes, with the command above.
+**Reproducible:** yes, with the command above (paths updated to the post-E11 `data/indoor_50/`
+layout). Note this ran against the *original* 50 scenes, before E11's 24-scene swap -- it has not
+been rerun against the 24 replacement scenes (scene_I51-I74) or the final curated 50.
 
-### E11. Registration quality assessment on `indoor_50` (2026-10-15, in progress)
+### E11. Registration quality assessment and dataset curation for `indoor_50` (2026-10-15 to 2026-10-22)
 
 **Question.** Does the 2-3 inch baseline between the EVK4 and the FLIR camera produce noticeable
 parallax/misregistration at this scene distance (about 6-7 ft), and if so, does it mean separate
@@ -411,55 +414,161 @@ scenes need independent registrations rather than one shared mapping?
    explained by the two-cluster offset alone) -- suspected cause: parallax, i.e. true disparity
    that depends on each scene's own depth content, which no single per-group rigid mapping can
    correct for.
-7. Current best approach (not yet concluded): independent per-scene registration as in step 1, but
-   against GT **DoLP** instead of intensity, and with heatmap denoising disabled
-   (`--no-denoise-heatmap`, added to `register_crop()`/`save_comparison_plot()` specifically for
-   this test -- MI scored against the raw event heatmap rather than its median-filtered version).
-   Same scale range and default grid density as step 1.
-   ```
-   python -m events2pol.check_registration --events-dir data/indoor_50_events \
-       --gt-dir data/indoor_50_gt --output-dir data/indoor_50_qc/registration_dolp_no_denoise \
-       --min-scale 0.6 --max-scale 0.85 --reference-channel dolp --no-denoise-heatmap \
-       --scenes scene_I<N>   # looped per scene, since --scenes takes one glob
-   ```
-   Visual review of scenes I1-I25 (by the person who collected the data) judged this the best
-   result so far. I26-I50 were still being generated when this entry was last updated.
+7. Tried independent per-scene registration as in step 1, but against GT **DoLP** instead of
+   intensity, and with heatmap denoising disabled (`--no-denoise-heatmap`, added to
+   `register_crop()`/`save_comparison_plot()` specifically for this test -- MI scored against the
+   raw event heatmap rather than its median-filtered version). Same scale range and default grid
+   density as step 1. Visual review of scenes I1-I25 (by the person who collected the data) judged
+   this the best approach tried up to that point, better than either the dataset-wide or
+   group-specific shared mappings (steps 4-6).
+8. Pivoted from "register against all 50 scenes with one scale range" to an explicitly bounded,
+   visually-calibrated search space, since the unbounded position search was still letting weak
+   scenes converge to confidently-wrong fits. Added `min_center_x`/`max_center_x`/`min_center_y`/
+   `max_center_y` to `register_crop()`/`check_registration.py` (previously only crop height/scale
+   had a configurable range; center position was always searched over its full geometric range).
+   The person reviewing the data picked 4 "good" examples (I1, I2, I6, I22), 3 "large translational
+   offset" examples (I20, I30, I35), and 3 "large scale error" examples (I26, I33, I34) from the
+   step-7 comparison plots; exact fitted values for these 9 (rerun individually, same step-7
+   settings, to work around step 7's shared-output-dir CSV being overwritten each invocation)
+   gave:
+   - Good: scale 0.679-0.709, center_x 589-673, center_y 555-566.
+   - Bad (translation): scale 0.60-0.605 (also near the scale floor), center_x 512/536/718,
+     center_y 216/256/519.
+   - Bad (scale): scale 0.60/0.60/0.7875, i.e. not always `at_bound` under [0.6, 0.85] -- I26's
+     0.7875 is a real example the boundary flag alone would have missed.
+   Derived bounds with margin beyond the good cluster: `--min-scale 0.64 --max-scale 0.74
+   --min-center-x 560 --max-center-x 700 --min-center-y 540 --max-center-y 585`, grid density
+   `--num-scales 8 --num-positions 20` (~3,200 coarse evaluations/scene, estimated ~4.6 min/scene
+   extrapolating from step 3's default-grid-vs-full-density timing (~2 min at 1,280 evaluations,
+   ~20-24 min at 15,360), i.e. ~0.085 s/evaluation and ~3.8 h total for all 50 scenes).
+9. The full 50-scene run at those settings did not finish in the estimated time: individual scenes
+   took 20 min to over 90 min (confirmed still running, not stalled, via `ps`/timestamps in the
+   background task log) -- roughly 10-20x the estimate, continuing for about 20.5 hours before
+   being stopped partway through (37 of 50 scenes done). Root cause: scipy's Powell step has no
+   iteration cap by default (`maxiter`/`maxfev` default to `len(x0)*1000 = 3000`), and on the
+   noisier, non-denoised MI landscape -- compounded by some scenes' true optimum sitting right at
+   the new tight bounds, which can make Powell thrash near a boundary -- that uncapped refinement
+   can run far longer than on the smooth, denoised landscape the original timing estimate (step 1)
+   was based on. Added `powell_maxiter` to `register_crop()` (caps `maxiter` and `maxfev` at
+   `20*maxiter`; `None`, the default, keeps the old unbounded behavior). Also fixed a related bug
+   while here: the code only accepted Powell's refined result when `result.success` was `True`,
+   discarding it (reverting to the coarse-grid point) whenever Powell merely ran out of iterations
+   even if its best-found point already scored higher than the coarse grid -- changed to compare
+   scores directly, since Powell tracks its best point throughout regardless of formal convergence.
+   `powell_maxiter=50` (with the 20x `maxfev` margin) reproduced the step-8 estimate almost
+   exactly (one previously-stuck scene: 4m38s, matching the original ~4.6 min/scene prediction),
+   so the remaining 13 scenes were resumed with the cap; all 50 finished in about 21.5 h total
+   (most of it the uncapped first 37). The first 37 scenes (uncapped Powell) and the last 13
+   (`powell_maxiter=50`) are therefore not run under identical settings, though no visible quality
+   difference was reported between them.
+10. Visual review of all 50 comparison plots (by the person who collected the data) found 24 with
+    noticeable parallax: I3, I7, I8, I9, I10, I11, I12, I13, I14, I15, I17, I18, I21, I24, I25,
+    I26, I27, I30, I31, I32, I34, I35, I38, I40. Moved to `indoor_50_events_unused`/
+    `indoor_50_gt_unused` (siblings of `indoor_50_events`/`indoor_50_gt`), leaving 26 scenes.
+    Cross-check: all 4 scenes that had hit `at_bound=True` in this run (I15, I27, I30, I34) were
+    among the 24 excluded -- i.e. the flag never left a known-boundary-pinned scene in the kept
+    set -- but it was far from sufficient on its own: 20 of the 24 excluded scenes had not tripped
+    any automated flag and were only caught by visual inspection.
+11. The physical rig (EVK4 + FLIR mount) was reset by the person collecting the data, invalidating
+    the step-8 search bounds for any further scenes; the new scenes were also deliberately shot
+    8-9 ft from the scene rather than 6-7 ft, specifically to reduce parallax. 24 replacement scenes
+    were recorded (`record_sweep.py` into `data/orig_events/`, GT into
+    `data/gt_raw/FLIR Mono Polarization/`, both moved into the `indoor_50` event/GT directories),
+    labeled scene_I51-I74 (continuing the existing numbering rather than restarting at 1, to keep
+    scene names unique dataset-wide).
+12. Ran a **broad** search (full `[0.4, 1.0]` scale range, no center restriction, default grid
+    5x16, `--powell-maxiter 150` as a safety margin) on 4 of the new scenes (I51, I58, I64, I74) to
+    relocate the reset rig's registration. Finished in ~7.5 min total for all 4 (confirming the
+    step-9 slowdown was specifically a tight-bounds-plus-no-denoise interaction, not an inherent
+    cost of `--no-denoise-heatmap` by itself). I64 and I74 agreed closely (scale 0.7027/0.7013,
+    center (647.4, 465.9)/(628.9, 465.2)); I51 (scale 0.5422, center_y 321.0) and I58 (MI 0.0029,
+    roughly an order of magnitude below the other three) looked like outliers and were set aside
+    rather than folded into the reference set.
+13. Derived new tight bounds from I64/I74 alone (margin sized similarly to step 8, larger in
+    absolute terms since only 2 reference points were available this time):
+    `--min-scale 0.65 --max-scale 0.75 --min-center-x 590 --max-center-x 690 --min-center-y 425
+    --max-center-y 505`, same grid and cap as the (capped) step-9 run
+    (`--num-scales 8 --num-positions 20 --powell-maxiter 50`). Ran all 24 new scenes: completed in
+    the expected time (no repeat of the step-9 slowdown), zero `at_bound` flags and zero errors.
+    Visual review (by the person who collected the data) judged every one of the 24 satisfactory.
+14. Consolidated the dataset layout to `data/indoor_50/{indoor_50_events, indoor_50_gt,
+    indoor_50_events_unused, indoor_50_gt_unused, registration}` -- `registration/` merges the
+    step-9 and step-13 outputs (74 scene subfolders, scene_I1-I50 and scene_I51-I74, no name
+    collisions) -- and deleted every other intermediate registration-experiment output directory
+    from this entry (step 1's intensity+denoise run, step 4's dataset-wide median render, step 6's
+    group-specific median render, step 7's DoLP+no-denoise run, step 12's broad search, and an
+    untracked intensity+no-denoise sanity check run before step 7), plus the E10 GT-duplicate-check
+    output (its underlying finding, zero duplicates, still holds for the kept scenes; the report
+    artifact itself was not preserved at the new location). `check_registration.py`,
+    `check_gt_duplicates.py`, `check_recording_health.py`, `apply_shared_registration.py`, and
+    `show_registration_images.py` all had their default `--events-dir`/`--gt-dir`/`--output-dir`
+    updated to the new `data/indoor_50/...` paths.
 
-**Result so far.** Not concluded. Open questions: whether DoLP + no-denoise per-scene registration
-(step 7) is good enough to use as-is across all 50 scenes once I26-I50 are reviewed; whether the
-remaining misalignment is genuinely parallax (untested directly -- would need the tiled/local
-registration check discussed but not yet built, splitting each scene into sub-regions and checking
-whether a single per-scene rigid mapping fits all of them equally well) or still partly a
-registration-search artifact; and what to do about I10/I13/I14, which never successfully registered
-under any approach tried so far.
+**Result.** `indoor_50` is finalized at 50 usable scenes (26 from the original rig setup, scene
+numbers scattered through I1-I50; 24 from the reset setup, scene_I51-I74), with 24 scenes excluded
+for visible parallax (`data/indoor_50/indoor_50_events_unused`/`indoor_50_gt_unused`). Parallax from
+the 2-3 inch baseline at ~6-7 ft is real and scene-dependent (confirmed directly by the step-10
+visual review, not just inferred from fit scatter as in steps 4-6) but not universal -- the majority
+of scenes (50 of 74 collected, across two different physical rig configurations) register cleanly
+once given a properly calibrated search space. (Batch 2's clean results, step 13, aren't attributable
+to the search method alone -- those scenes were also shot 8-9 ft out rather than 6-7 ft, specifically
+to reduce parallax; see step 11.) Registration method settled on: GT **DoLP** (not
+intensity) as the reference channel, event heatmap denoising **disabled**, explicit scale and
+center search bounds derived per physical-rig session from a handful of visually-inspected reference
+scenes (covering both clearly-good and clearly-bad examples where available), grid density 8 heights
+x 20 positions, Powell refinement capped at 50 iterations (1,000 function evaluations). This is now
+the default recipe for registering `indoor_50` scenes, and the broad-search-then-derive-tight-bounds
+step (12-13) needs to be repeated after any further physical rig change.
 
-**Takeaways so far.**
+**Open question not resolved:** whether the remaining parallax in the 24 excluded scenes could be
+corrected rather than discarded (e.g. per-region/tiled local registration instead of one rigid
+mapping per scene, discussed but not built) was not pursued -- exclusion was simpler and the
+replacement scenes (step 11) made it unnecessary for reaching 50 usable scenes this round.
+
+**Takeaways.**
 - `register.py`'s documented choice of intensity over DoLP as the default registration target (on
   the stated rationale that intensity structure correlates better with event-count structure for
   ordinary scenes) did not hold up on `indoor_50` -- DoLP performed better once the heatmap
   denoising confound was also removed. Worth retesting on other scenes/datasets before generalizing
   this back into the default.
 - A sparse coarse position grid (register.py's original hardcoded 16x16) can strand Powell's
-  refinement at the grid's own boundary rather than a real optimum; `num_positions` is now a
-  parameter specifically to test for and fix this, but it is expensive to raise (~10x runtime at
-  15x32) since the coarse grid's resize+MI evaluations, not `.raw` decoding, dominate per-scene
-  cost.
+  refinement at the grid's own boundary rather than a real optimum; `num_positions` and explicit
+  `min_center_x`/`max_center_x`/`min_center_y`/`max_center_y` bounds exist specifically to test for
+  and fix this. Raising grid density is expensive (~10x runtime at 15x32 vs. the 5x16 default,
+  confirmed in step 3) since the coarse grid's resize+MI evaluations, not `.raw` decoding, dominate
+  per-scene cost (~0.085 s/evaluation, independent of search range width) -- narrowing the search
+  range at fixed density is the cheap way to gain resolution, raising density itself is not.
+- Combining `--no-denoise-heatmap` with a narrow center/scale range can make Powell's uncapped
+  refinement pathologically slow (step 9: 20-90+ min/scene observed vs. ~4.6 min expected),
+  apparently when a scene's true optimum sits at or near the restricted boundary. `powell_maxiter`
+  (step 9) fixes this at a small, bounded cost in precision and should be set whenever
+  `--no-denoise-heatmap` and a narrowed range are combined; a *broad*, unrestricted search (step
+  12) does not show this slowdown even with denoising disabled, so the interaction is specifically
+  about tight bounds plus a noisy objective, not either alone.
 - A single global per-scene registration search is not very robust on weak/ambiguous scenes --
   several scenes converged to confidently-wrong fits (low MI, visually nonsensical) rather than
   failing loudly, so a fitted result's plausibility needs a human visual check, not just whether
-  the search technically converged (`at_bound`/`mi` alone were not sufficient flags).
-- The camera mount being readjusted mid-collection produces a real, measurable cluster structure in
-  the per-scene registration fits (confirmed, not just suspected) -- but a simple two-cluster model
-  does not fully explain the remaining scene-to-scene inconsistency seen under either the
-  dataset-wide or the group-specific shared mapping, which is why registration was moved back to a
-  per-scene independent search (step 7) rather than any shared-mapping approach.
+  the search technically converged. This held up through the end: of the 24 scenes ultimately
+  excluded, only 4 had tripped the `at_bound` flag (step 10) -- the flag never *missed* a real
+  failure in the kept set, but it caught only a minority of the real failures, so it is a
+  supplementary signal, not a substitute for visual review.
+- A dataset-wide or even a two-group shared registration mapping (steps 4-6) was tried and
+  abandoned: a simple cluster model never fully explained the scene-to-scene scatter. What
+  ultimately worked was the opposite of pooling -- independent per-scene search, but with a tightly
+  and explicitly bounded search space recalibrated from a few visually-checked reference scenes
+  every time the physical rig changed (steps 8, 13).
+- The camera mount being readjusted mid-collection (confirmed, not just suspected, via the step 11
+  physical reset) means registration calibration is tied to a specific rig session, not to the
+  dataset as a whole -- any future `indoor_50` collection batch needs its own steps 12-13 before
+  trusting a search space carried over from a prior batch.
 
-**Reproducible:** `check_registration.py`/`apply_shared_registration.py`/
-`show_registration_images.py` commands above, with the same `--events-dir`/`--gt-dir`. The
-per-scene denser-grid reruns (step 3) and the median computations (steps 4, 6) used ad hoc Python
-snippets, not saved scripts; the exact fitted values are in this entry and in
-`data/indoor_50_qc/registration/registration_report.csv` (step 1) /
-`data/indoor_50_qc/registration_dolp_no_denoise/` (step 7, in progress).
+**Reproducible:** `check_registration.py`, `apply_shared_registration.py`,
+`show_registration_images.py` commands as shown above, now against `data/indoor_50/indoor_50_events`
+/ `data/indoor_50/indoor_50_gt` (the scripts' updated defaults). The reference-scene selection
+(step 8), per-scene value extraction reruns (steps 8, 12), and bound derivation (steps 8, 13) used
+ad hoc Python/shell, not saved scripts; the exact fitted values are recorded in this entry and in
+`data/indoor_50/registration/scene_I<N>/registration_report.csv` for every one of the 74 collected
+scenes.
 
 ---
 

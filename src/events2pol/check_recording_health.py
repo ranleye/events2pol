@@ -147,9 +147,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(
         description="Checks each scene's rotation recording for stage/event-rate red flags.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--events-dir', default='data/indoor_50_events',
+    parser.add_argument('--events-dir', default='data/indoor_50/indoor_50_events',
                         help='Directory of scene subdirectories')
-    parser.add_argument('--output-dir', default='data/indoor_50_qc/recording_health',
+    parser.add_argument('--output-dir', default='data/indoor_50/recording_health',
                         help='Directory for the outputs')
     parser.add_argument('--scenes', default='*', help='Glob pattern selecting scene directory names')
     main(parser.parse_args())

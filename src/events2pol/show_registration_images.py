@@ -47,7 +47,7 @@ def main(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--events-dir', default='data/indoor_50_events')
-    parser.add_argument('--gt-dir', default='data/indoor_50_gt')
+    parser.add_argument('--events-dir', default='data/indoor_50/indoor_50_events')
+    parser.add_argument('--gt-dir', default='data/indoor_50/indoor_50_gt')
     parser.add_argument('--scene', required=True, help="Scene directory name, e.g. 'scene_I1'")
     main(parser.parse_args())

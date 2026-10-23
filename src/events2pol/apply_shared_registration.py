@@ -75,8 +75,8 @@ if __name__ == '__main__':
         description='Applies one fixed registration mapping to every scene, for visually checking '
                     'whether a single shared mapping works across the whole dataset.',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--events-dir', default='data/indoor_50_events', help='Directory of scene subdirectories')
-    parser.add_argument('--gt-dir', default='data/indoor_50_gt', help='Directory of FLIR .h5 captures')
+    parser.add_argument('--events-dir', default='data/indoor_50/indoor_50_events', help='Directory of scene subdirectories')
+    parser.add_argument('--gt-dir', default='data/indoor_50/indoor_50_gt', help='Directory of FLIR .h5 captures')
     parser.add_argument('--output-dir', required=True, help='Directory for the comparison plots')
     parser.add_argument('--crop-height', type=float, required=True, help='Fixed crop height, in GT px')
     parser.add_argument('--center-x', type=float, required=True, help='Fixed crop center x, in GT px')

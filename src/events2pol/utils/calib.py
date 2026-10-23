@@ -25,7 +25,7 @@ stage = instruments.BSC203_HDR50()
 # True zero --> 126.40 deg
 
 
-stage.set_angle(126.8)
+stage.set_angle(127)
 position = stage.status['position']
 converted_position = (position * 360) / (MOTOR_STAGE_RATIO * MOTOR_FREV_STEP)
 print(f"True position (deg): {converted_position}")

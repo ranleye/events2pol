@@ -286,7 +286,8 @@ def _mutual_information(a, b, bins=MI_HISTOGRAM_BINS):
 
 def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
                   min_crop_h=None, max_crop_h=None, num_heights=20, num_positions=16,
-                  denoise_heatmap=True):
+                  denoise_heatmap=True, min_center_x=None, max_center_x=None,
+                  min_center_y=None, max_center_y=None, powell_maxiter=None):
     """
     Searches (crop_height, center_x, center_y) to maximize mutual information (MI, see
     _mutual_information()) between a resized crop of gt_reference_full and event_heatmap, scored
@@ -313,6 +314,23 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
             its median-filtered version -- for testing whether the denoising step itself is
             distorting the registration (e.g. smoothing away real structure near object edges)
             rather than just stripping impulsive noise.
+        -   min_center_x, max_center_x, min_center_y, max_center_y: Optional bounds (in
+            gt_reference_full pixels) narrowing the center search below its default full valid
+            range. None (the default) leaves that axis unrestricted, same as before this option
+            existed. Each bound is intersected with the geometric range a given crop_height allows
+            (crop_w/2 .. native_w - crop_w/2, and similarly for y); if the intersection is empty
+            at some crop_height, that height is skipped in the coarse grid rather than raising, so
+            a width range that's only reachable at some heights still works. Narrowing these lets
+            a fixed grid density (num_heights x num_positions) resolve a known-good region more
+            finely instead of spending evaluations on positions already ruled out.
+        -   powell_maxiter: Caps Powell's 'maxiter' and 'maxfev' (at 20x maxiter). None (the
+            default) leaves scipy's own default (len(x0)*1000 = 3000) in effect, same as before
+            this option existed. On a noisy objective (e.g. denoise_heatmap=False) or a coarse
+            point sitting at a tight center_x/center_y bound, Powell's refinement can take far
+            longer to decide it has converged than on a smooth one -- observed per-scene cost
+            swinging from ~20 min to over an hour on indoor_50 with denoise_heatmap=False and a
+            narrow center range, against single-digit seconds of coarse-grid cost. Capping this
+            trades a small amount of refinement precision for a predictable worst-case runtime.
 
     Returns (crop_height, center_x, center_y, best_mi).
     """
@@ -339,13 +357,19 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
         return _mutual_information(candidate, scored_heatmap)
 
     # Coarse grid: sweep crop height (i.e. scale), and at each height sweep a coarse grid of
-    # valid center positions.
+    # valid center positions, each axis intersected with the caller's restriction (if any).
     best_score = -1.0
-    best_params = (float(min_crop_h), native_w / 2.0, native_h / 2.0)
+    best_params = None
     for crop_h in np.linspace(min_crop_h, max_crop_h, num_heights):
         crop_w = crop_h * target_w / target_h
-        cx_range = np.linspace(crop_w / 2.0, native_w - crop_w / 2.0, num_positions)
-        cy_range = np.linspace(crop_h / 2.0, native_h - crop_h / 2.0, num_positions)
+        cx_lo = crop_w / 2.0 if min_center_x is None else max(crop_w / 2.0, min_center_x)
+        cx_hi = native_w - crop_w / 2.0 if max_center_x is None else min(native_w - crop_w / 2.0, max_center_x)
+        cy_lo = crop_h / 2.0 if min_center_y is None else max(crop_h / 2.0, min_center_y)
+        cy_hi = native_h - crop_h / 2.0 if max_center_y is None else min(native_h - crop_h / 2.0, max_center_y)
+        if cx_lo >= cx_hi or cy_lo >= cy_hi:
+            continue  # this height's valid center range doesn't overlap the caller's restriction
+        cx_range = np.linspace(cx_lo, cx_hi, num_positions)
+        cy_range = np.linspace(cy_lo, cy_hi, num_positions)
         for cx in cx_range:
             for cy in cy_range:
                 s = score((crop_h, cx, cy))
@@ -353,14 +377,29 @@ def register_crop(gt_reference_full, event_heatmap, target_hw=TARGET_HW, *,
                     best_score = s
                     best_params = (float(crop_h), float(cx), float(cy))
 
+    if best_params is None:
+        raise ValueError("No (crop_height, center_x, center_y) in the search ranges produces a "
+                         "valid crop -- min_center_x/max_center_x/min_center_y/max_center_y may be "
+                         "too narrow or inconsistent with min_crop_h/max_crop_h.")
+
     # Local refinement around the best coarse point.
+    cx_bound = (0 if min_center_x is None else min_center_x,
+               native_w if max_center_x is None else max_center_x)
+    cy_bound = (0 if min_center_y is None else min_center_y,
+               native_h if max_center_y is None else max_center_y)
+    options = ({'maxiter': powell_maxiter, 'maxfev': powell_maxiter * 20}
+              if powell_maxiter is not None else None)
     result = minimize(
         lambda params: -score(params),
         x0=np.array(best_params),
         method='Powell',
-        bounds=[(min_crop_h, max_crop_h), (0, native_w), (0, native_h)],
+        bounds=[(min_crop_h, max_crop_h), cx_bound, cy_bound],
+        options=options,
     )
-    if result.success and -result.fun > best_score:
+    # Powell tracks its best point throughout, so a capped/unconverged run (result.success=False)
+    # still returns a usable, likely-improved point -- only the score comparison matters here, not
+    # whether scipy considers the run fully converged.
+    if -result.fun > best_score:
         crop_h, cx, cy = (float(v) for v in result.x)
         best_score = float(-result.fun)
     else:

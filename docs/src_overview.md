@@ -181,6 +181,21 @@ Registers FLIR polarization ground truth to the event data's field of view.
   noise (see `check_registration.py` below). `save_comparison_plot()` takes the same
   `denoise_heatmap` flag, which must match whatever `register_crop()` was called with so the
   displayed MI score and joint histogram reflect what the search actually optimized.
+- `register_crop()` also takes `min_center_x`/`max_center_x`/`min_center_y`/`max_center_y` (all
+  `None` by default, i.e. the full geometric range, same as before these existed) to narrow the
+  center search below its default full-image range, and `powell_maxiter` (`None` by default, i.e.
+  scipy's own default of `len(x0)*1000 = 3000`) to cap the Powell refinement stage's iterations
+  (and 20x that in function evaluations). Narrowing the center range lets a fixed grid density
+  resolve a known-good region more finely instead of wasting evaluations on ruled-out positions;
+  capping Powell bounds its worst-case runtime, which matters because a noisy, non-denoised
+  objective (`denoise_heatmap=False`) combined with a center/scale range tight enough that some
+  scene's true optimum sits at the boundary can make uncapped Powell take 20-90+ minutes per scene
+  instead of single-digit minutes (see E11 in experiments.md) -- a *broad*, unrestricted search does
+  not show this slowdown even with denoising disabled, so the pathology is specifically about tight
+  bounds plus a noisy objective together. When Powell's result scores higher than the coarse grid's,
+  it's used regardless of whether scipy considers the run formally "successful" (i.e. fully
+  converged) -- Powell tracks its best point throughout even when capped, so a capped/unconverged
+  run still returns something better than discarding it back to the coarse-grid point.
 - Multiple bias variants of the same scene are registered independently, then reconciled to one
   per-scene registration by taking the median of each parameter.
 - Outputs per scene: `{scene}.npy` (shape `(2, H, W)` `float32`, channel 0 DoLP, channel 1 AoP),
@@ -265,14 +280,34 @@ coordinates of the window with the lowest mean DoLP. Used to select low-DoLP ref
 
 ## Dataset quality checks (`indoor_50`)
 
-Scripts written to assess a newly collected 50-scene dataset (`data/indoor_50_events/scene_I<N>/`,
-`data/indoor_50_gt/scene_I<N>.h5`) before committing it to the training-data-prep pipeline: an EVK4
-and a FLIR polarization camera mounted 2-3 inches apart, imaging static indoor scenes about 6-7 ft
-away. `scene_I<N>/` holds raw, unconverted EVT3 recordings in `record_sweep.py`'s single-period
-layout (`rotation.raw`, `positions.npy`, `ts_samples.npy`, `other_data.csv`), not yet in the flat
-V2E `.hdf5` schema -- these scripts read `.raw` directly, so none of them perform or require a
-`.raw`-to-`.hdf5` conversion. Outputs live under `data/indoor_50_qc/`. Full investigation recorded
-as E10/E11 in [experiments.md](experiments.md).
+Scripts written to assess a newly collected dataset before committing it to the training-data-prep
+pipeline: an EVK4 and a FLIR polarization camera mounted 2-3 inches apart, imaging static indoor
+scenes 6-7 ft away (the original 26 kept scenes) or 8-9 ft away (the 24 replacement scenes,
+scene_I51-I74, shot farther out specifically to reduce parallax -- E11). Full investigation recorded
+as E10/E11 in
+[experiments.md](experiments.md); E11 concluded with `indoor_50` curated to its final layout:
+```
+data/indoor_50/
+    indoor_50_events/, indoor_50_gt/              -- 50 kept scenes (scene_I<N>/, scene_I<N>.h5)
+    indoor_50_events_unused/, indoor_50_gt_unused/ -- 24 scenes excluded for visible parallax
+    registration/                                  -- scene_I<N>/ per scene, all 74 collected
+```
+`scene_I<N>/` holds raw, unconverted EVT3 recordings in `record_sweep.py`'s single-period layout
+(`rotation.raw`, `positions.npy`, `ts_samples.npy`, `other_data.csv`), not yet in the flat V2E
+`.hdf5` schema -- these scripts read `.raw` directly, so none of them perform or require a
+`.raw`-to-`.hdf5` conversion. Scripts' CLI defaults point at this layout
+(`data/indoor_50/indoor_50_events` etc.); `check_gt_duplicates.py`/`check_recording_health.py`'s
+default output dirs (`data/indoor_50/gt_duplicates`, `data/indoor_50/recording_health`) don't exist
+yet as of this writing -- both scripts were last run to scratch locations, not regenerated at the
+new paths.
+
+**Settled registration recipe (E11):** GT **DoLP**, not intensity; event heatmap denoising
+**disabled**; explicit, narrow `--min-scale`/`--max-scale`/`--min-center-x`/`--max-center-x`/
+`--min-center-y`/`--max-center-y` bounds derived from a handful of visually-inspected reference
+scenes (ideally including both clearly-good and clearly-bad examples); `--num-scales 8
+--num-positions 20`; `--powell-maxiter 50`. This needs re-deriving (a broad, unrestricted search on
+a few reference scenes, then a tight search on the rest) after any physical rig change -- the camera
+mount was confirmed to have been physically reset once already between the two `indoor_50` batches.
 
 ### `events2pol/check_registration.py` — Complete
 Registers each scene's own FLIR GT capture to its own raw EVT3 recording at full sensor resolution
@@ -288,12 +323,14 @@ training crop, not full sensor. Needs the Metavision SDK (`.venv-metavision` + O
 
 - `--reference-channel` (`intensity`, default, or `dolp`): which GT channel to register against.
   Intensity is `register.py`'s own documented default rationale (event-count structure correlates
-  with intensity structure better than DoLP for ordinary scenes); DoLP is a fallback, found to
-  register noticeably better than intensity on this dataset once combined with
+  with intensity structure better than DoLP for ordinary scenes); DoLP is what `indoor_50`
+  ultimately settled on, found to register noticeably better than intensity once combined with
   `--no-denoise-heatmap` (E11).
 - `--no-denoise-heatmap`: scores MI against the raw event heatmap instead of the median-filtered
   version `register_crop()` uses by default (see `register.py` above) -- tests whether the
-  denoising itself was distorting the fit.
+  denoising itself was distorting the fit. Settled on as part of `indoor_50`'s recipe, but combined
+  with a narrow center/scale range this can make Powell's refinement pathologically slow unless
+  `--powell-maxiter` is also set (E11) -- a broad/unrestricted search doesn't show this slowdown.
 - `--num-positions`: position-grid density per axis in the coarse search (see `register.py`
   above). Raising it (along with `--num-scales`) fixed several scenes whose fit was landing
   exactly on the default 16x16 grid's own boundary rather than a real optimum -- but at a steep
@@ -301,15 +338,22 @@ training crop, not full sensor. Needs the Metavision SDK (`.venv-metavision` + O
   15x32 (15,360 evaluations/scene) took roughly 10x longer per scene, since each coarse evaluation
   resizes the full GT image and rescoring is the dominant per-scene cost, not reading the `.raw`
   file (confirmed by `apply_shared_registration.py` below, which skips the search entirely and
-  runs in seconds per scene).
-- Cross-scene consistency check: since the camera mount can be physically readjusted between
-  recording sessions (unlike `register_sweep.py`'s case, where one mount setting covers the whole
-  sweep), a single global median/spread across all scenes isn't assumed. Instead, `--clean-range`
-  names a scene-index range confirmed to share one fixed mount configuration; its spread (reusing
-  `register_sweep.py`'s `sensor_mapping()`/`np.ptp` formulas, aggregated across scenes rather than
-  bias configs) calibrates the expected natural scatter, and `--tolerance-px` flags scenes/jumps
-  that exceed it. In practice this undersold real cluster structure in the data (E11) and needs a
-  human look at `cross_scene_params.png`, not just the automated flag, to find the real boundary.
+  runs in seconds per scene). `indoor_50` settled on 8x20 as a middle ground, paired with narrowed
+  `--min-center-x`/etc. ranges so the same evaluation budget resolves a known-good region finely
+  instead of searching the whole image.
+- `--min-center-x`/`--max-center-x`/`--min-center-y`/`--max-center-y` (GT px; `register.py`): narrow
+  the center search below its default full-image range. Unset (the default) searches the full
+  range, same as before these existed.
+- `--powell-maxiter` (`register.py`): caps Powell's refinement iterations/evaluations, bounding its
+  worst-case runtime at some cost in precision -- see the `--no-denoise-heatmap` entry above.
+- Cross-scene consistency check: `--clean-range` names a scene-index range assumed to share one
+  fixed mount configuration; its spread (reusing `register_sweep.py`'s `sensor_mapping()`/`np.ptp`
+  formulas, aggregated across scenes rather than bias configs) calibrates the expected natural
+  scatter, and `--tolerance-px` flags scenes/jumps that exceed it. In practice (E11) this undersold
+  real cluster structure in the data and needed a human look at `cross_scene_params.png`; `indoor_50`
+  was ultimately curated by direct visual review of every scene's `<scene>_comparison.png`
+  (per-scene registration quality) rather than by this automated consistency check, which remains
+  available but is not the deciding signal.
 - Output: `registration_report.csv` (one row per scene), `<scene>_comparison.png` per scene (off
   via `--no-plot-comparison`), `cross_scene_params.png` (scale/center_x/center_y vs. scene index).
 
@@ -319,7 +363,10 @@ several independently-registered scenes -- to every scene's own GT and event hea
 per-scene search at all, and saves a comparison plot for each. For visually checking whether scenes
 can share one registration (justified when the mount doesn't change between them) rather than each
 needing its own independent fit. Reuses the same functions `check_registration.py` does, minus
-`register_crop()` itself. Needs the Metavision SDK.
+`register_crop()` itself. Needs the Metavision SDK. Used in E11 to test a dataset-wide and then a
+two-group shared mapping for `indoor_50`; both were tried and abandoned in favor of per-scene
+independent search with a tightly bounded range (see the settled recipe above) -- kept as a tool for
+this kind of check, not because `indoor_50` ended up using a shared mapping.
 
 ### `events2pol/show_registration_images.py` — Complete
 Interactively displays one scene's full-size GT intensity and full-sensor event heatmap, one after

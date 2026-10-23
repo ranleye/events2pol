@@ -63,6 +63,11 @@ def parse_range(s):
     return int(lo), int(hi)
 
 
+def _near(value, bound):
+    """True if value sits within AT_BOUND_FRAC of a given search bound; bound=None is never near."""
+    return bound is not None and abs(value - bound) <= AT_BOUND_FRAC * max(abs(bound), 1.0)
+
+
 def check_scene(scene_dir, gt_path, args):
     config = load_scene_metadata(scene_dir / 'other_data.csv')
     period = first_period_counts(scene_dir, config['start_angle'])
@@ -78,10 +83,15 @@ def check_scene(scene_dir, gt_path, args):
     crop_h, cx, cy, mi = register_crop(gt_reference, heatmap, target_hw=SENSOR_HW,
                                        min_crop_h=min_crop_h, max_crop_h=max_crop_h,
                                        num_heights=args.num_scales, num_positions=args.num_positions,
-                                       denoise_heatmap=args.denoise_heatmap)
+                                       denoise_heatmap=args.denoise_heatmap,
+                                       min_center_x=args.min_center_x, max_center_x=args.max_center_x,
+                                       min_center_y=args.min_center_y, max_center_y=args.max_center_y,
+                                       powell_maxiter=args.powell_maxiter)
     scale = crop_h / height
     at_bound = (abs(scale - args.min_scale) <= AT_BOUND_FRAC * args.min_scale
-                or abs(scale - args.max_scale) <= AT_BOUND_FRAC * args.max_scale)
+                or abs(scale - args.max_scale) <= AT_BOUND_FRAC * args.max_scale
+                or _near(cx, args.min_center_x) or _near(cx, args.max_center_x)
+                or _near(cy, args.min_center_y) or _near(cy, args.max_center_y))
     excluded = period['max_rate'] > MAX_EVENT_RATE
 
     result = {
@@ -278,12 +288,12 @@ if __name__ == '__main__':
         description="Registers each scene's own FLIR GT capture to its own raw EVT3 event "
                     "recording, independently per scene, at full sensor resolution.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--events-dir', default='data/indoor_50_events',
+    parser.add_argument('--events-dir', default='data/indoor_50/indoor_50_events',
                         help='Directory of scene subdirectories (rotation.raw, positions.npy, '
                             'ts_samples.npy, other_data.csv)')
-    parser.add_argument('--gt-dir', default='data/indoor_50_gt',
+    parser.add_argument('--gt-dir', default='data/indoor_50/indoor_50_gt',
                         help="Directory of FLIR .h5 captures, one per scene, named '<scene>.h5'")
-    parser.add_argument('--output-dir', default='data/indoor_50_qc/registration',
+    parser.add_argument('--output-dir', default='data/indoor_50/registration',
                         help='Directory for the outputs')
     parser.add_argument('--min-scale', type=float, required=True,
                         help='Smallest scale searched, in GT px per sensor px')
@@ -296,6 +306,22 @@ if __name__ == '__main__':
                             'coarse-grid height; raise this for scenes whose fit lands exactly on '
                             'the default grid boundary (a sign the coarse search, not just Powell, '
                             'needs to look harder)')
+    parser.add_argument('--min-center-x', type=float, default=None,
+                        help='Smallest center_x searched, in GT px. Unset searches the full valid '
+                            'range (same as before this option existed)')
+    parser.add_argument('--max-center-x', type=float, default=None,
+                        help='Largest center_x searched, in GT px')
+    parser.add_argument('--min-center-y', type=float, default=None,
+                        help='Smallest center_y searched, in GT px')
+    parser.add_argument('--max-center-y', type=float, default=None,
+                        help='Largest center_y searched, in GT px')
+    parser.add_argument('--powell-maxiter', type=int, default=None,
+                        help="Caps Powell's refinement iterations (and 20x that in function "
+                            'evaluations), bounding its worst-case runtime at some cost in '
+                            'precision. Unset uses scipy default (len(x0)*1000=3000), same as '
+                            'before this option existed -- on a noisy (--no-denoise-heatmap) '
+                            'objective or a coarse point sitting at a tight center bound, Powell '
+                            'can otherwise take 20-90+ minutes per scene instead of seconds')
     parser.add_argument('--denoise-heatmap', dest='denoise_heatmap', action='store_true', default=True,
                         help='Median-filter the event heatmap before MI scoring (default on)')
     parser.add_argument('--no-denoise-heatmap', dest='denoise_heatmap', action='store_false',
