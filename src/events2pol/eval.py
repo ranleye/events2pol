@@ -34,7 +34,7 @@ import matplotlib.cm as cm
 from skimage.metrics import structural_similarity as ssim
 from tqdm import tqdm
 
-from events2pol.train_polarization_new import PolarizationEventDataset
+from events2pol.train_polarization_new import EventsToPolDataset
 from events2pol.events2pol_unet.model.model import UNet_v1 as model_arch
 from events2pol.utils.eval_utils import shift_aop_range, rmse, psnr, mae, mce, median_ce
 
@@ -164,7 +164,7 @@ def main(args):
     model = load_model(args, device)
     sensor_size = (480, 640)
 
-    test_dataset = PolarizationEventDataset(
+    test_dataset = EventsToPolDataset(
         args.data_dir, args.gt_dir, 'test',
         args.num_bins, sensor_size=sensor_size
     )
@@ -205,8 +205,8 @@ if __name__ == '__main__':
                         help='Root GT dir (must contain test/ subdir)')
     parser.add_argument('--output_dir', default='eval_output/',
                         help='Directory to write eval_results_unet.csv')
-    parser.add_argument('--num_bins', type=int, default=600,
-                        help='Temporal bins per voxel — must match training')
+    parser.add_argument('--num_bins', type=int, default=180,
+                        help='Phase bins per voxel — must match training')
     parser.add_argument('--mask', default=True, action=argparse.BooleanOptionalAction,
                         help='Apply DoLP threshold mask to visualized AoP (--no-mask to disable)')
     parser.add_argument('--dolp_threshold', type=float, default=0.05,

@@ -1,7 +1,6 @@
 import argparse
 import glob
 import os
-import re
 
 import h5py
 import numpy as np
@@ -14,7 +13,7 @@ from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 
 from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
-from events2pol.events2pol_unet.events_contrast_maximization.utils.event_utils import events_to_voxel_torch
+from events2pol.utils.phase_voxel import build_phase_voxel
 
 def plot_grad_flow(named_parameters, count, epoch):
     ave_grads = []
@@ -39,34 +38,29 @@ def plot_grad_flow(named_parameters, count, epoch):
 # Dataset
 # ---------------------------------------------------------------------------
 
-# Matches register.py's group_scene_variants() convention: files named 'scene_{number}
-# _{extra info}_trimmed.hdf5', where '{extra info}' is optional and arbitrary, share one GT file
-# under the 'scene_{number}' name (e.g. 'scene_0_CT_15_trimmed.hdf5', 'scene_0_CT_20_trimmed.hdf5'
-# -> 'scene_0'), even though each variant is a separate training example.
-_SCENE_VARIANT_RE = re.compile(r'^(?P<scene>scene_\d+)(?:_.+)?_trimmed\.hdf5$')
-
-
-class PolarizationEventDataset(Dataset):
+class EventsToPolDataset(Dataset):
     """
-    Loads V2E synthetic event HDF5 files and paired GT polarization labels.
+    Loads phase-tagged, flat V2E-schema event HDF5 files and paired GT polarization labels, as
+    written by augment_phase_cropped_events.py.
 
-    Each item is one scene (one full 180° polarizer rotation):
-      - 'windows': list of voxel tensors, one per k-event window (num_bins, H, W)
-      - 'gt':      float32 tensor (3, H, W) — [DoLP, sin(2·AoP), cos(2·AoP)]
+    Each item is one (scene, crop window, rotation) training example:
+      - 'voxel': (num_bins, H, W) phase-voxel tensor (see utils/phase_voxel.build_phase_voxel)
+      - 'gt':    float32 tensor (3, H, W) -- [DoLP, sin(2*AoP), cos(2*AoP)]
 
-    V2E HDF5 schema: single dataset 'events', shape (N, 4), dtype uint32,
-    columns [t_μs, x, y, p] where p ∈ {0, 1}.
+    Event HDF5 schema: 'events' dataset (N, 4) uint32, columns [t_us, x, y, p] (p in {0, 1}), plus
+    a sibling 'phase_deg' dataset (N,) float32 (each event's interpolated LP angle, possibly
+    rotation-shifted) and a 'start_angle' file attribute (the scene's own, un-shifted start
+    angle) -- binning is by phase, not by elapsed time, since the events come from a controlled
+    polarizer sweep and phase is the more principled (and augmentation-compatible, via
+    build_phase_voxel()'s circular wraparound) representation.
 
-    GT .npy schema: shape (2, H, W) float32 — [DoLP, AoP_radians].
+    GT .npy schema: (2, H, W) float32 -- [DoLP, AoP_radians].
 
-    Two on-disk layouts are supported under events_root, both matched independently:
-      - '<scene_name>/*_events.h5': one file per scene subdirectory: scene name comes from the
-        directory, so it's also used directly as the display/variant name.
-      - '*.hdf5' (flat, no subdirectory -- e.g. raw_to_cropped_events.py's output): the GT scene
-        name is recovered from the filename via the 'scene_{number}_{extra info}_trimmed' /
-        '_trimmed' convention (see _SCENE_VARIANT_RE above), but the *file's own* basename is kept
-        as the display/variant name, since multiple variant files legitimately share one scene
-        name/GT file here.
+    Discovers scenes from a flat '*.hdf5' layout under events_root: each file's own basename
+    (without extension) is both its scene/variant name and the GT filename it must match 1:1 in
+    gt_root. Unlike the older bias-variant convention (multiple files sharing one GT), every
+    rotation-augmented variant here has its own distinct GT -- never one shared across variants of
+    the same physical scene -- so file discovery does not need any scene-grouping regex.
     """
 
     def __init__(self, data_dir, gt_dir, subset, num_bins, sensor_size):
@@ -75,37 +69,21 @@ class PolarizationEventDataset(Dataset):
             data_dir:    Root data directory (contains 'training/' and 'test/' subdirs)
             gt_dir:      Root GT directory (contains 'training/' and 'test/' subdirs)
             subset:      'training' or 'test'
-            num_bins:    Number of temporal bins in the voxel grid
+            num_bins:    Number of phase bins in the voxel grid
             sensor_size: (H, W) tuple
         """
         self.num_bins = num_bins
         self.sensor_size = sensor_size  # (H, W)
 
-        gt_subset = subset
         events_root = os.path.join(data_dir, subset)
-        gt_root = os.path.join(gt_dir, gt_subset)
+        gt_root = os.path.join(gt_dir, subset)
 
         self.scenes = []
-
-        for events_path in sorted(glob.glob(os.path.join(events_root, '*', '*_events.h5'))):
-            scene_name = os.path.basename(os.path.dirname(events_path))
+        for events_path in sorted(glob.glob(os.path.join(events_root, '*.hdf5'))):
+            scene_name = os.path.splitext(os.path.basename(events_path))[0]
             gt_path = os.path.join(gt_root, scene_name + '.npy')
             if os.path.exists(gt_path):
                 self.scenes.append((events_path, gt_path, scene_name))
-
-        for events_path in sorted(glob.glob(os.path.join(events_root, '*.hdf5'))):
-            basename = os.path.basename(events_path)
-            m = _SCENE_VARIANT_RE.match(basename)
-            if m:
-                scene_name = m.group('scene')
-            elif basename.endswith('_trimmed.hdf5'):
-                scene_name = basename[:-len('_trimmed.hdf5')]
-            else:
-                scene_name = os.path.splitext(basename)[0]
-            gt_path = os.path.join(gt_root, scene_name + '.npy')
-            if os.path.exists(gt_path):
-                variant_name = os.path.splitext(basename)[0]
-                self.scenes.append((events_path, gt_path, variant_name))
 
         if len(self.scenes) == 0:
             raise RuntimeError(
@@ -120,20 +98,18 @@ class PolarizationEventDataset(Dataset):
         events_path, gt_path, _ = self.scenes[idx]
         H, W = self.sensor_size
 
-        # Load V2E events: (N, 4) uint32 — [t_μs, x, y, p]
         with h5py.File(events_path, 'r') as f:
             raw = f['events'][:]
+            phase_deg = f['phase_deg'][:]
+            start_angle = float(f.attrs['start_angle'])
 
-        t = torch.from_numpy(raw[:, 0].astype(np.float32))
         x = torch.from_numpy(raw[:, 1].astype(np.float32))
         y = torch.from_numpy(raw[:, 2].astype(np.float32))
         p = torch.from_numpy(raw[:, 3].astype(np.float32)) * 2.0 - 1.0  # {0,1} → {-1,1}
+        phase = torch.from_numpy(phase_deg.astype(np.float32))
 
-        # Build voxel grids
-
-        voxel = events_to_voxel_torch(
-            x, y, t, p,
-            self.num_bins, sensor_size=(H, W)
+        voxel = build_phase_voxel(
+            x, y, phase, p, start_angle, self.num_bins, sensor_size=(H, W)
         )
 
         # Load GT: (2, H, W) [DoLP, AoP_radians]
@@ -199,20 +175,20 @@ def main(args):
         print(f'Resuming from {args.resume}, epoch {start_epoch}')
 
     sensor_size = (480, 640)  # H, W for 640×480 patches
-    train_dataset = PolarizationEventDataset(
+    train_dataset = EventsToPolDataset(
         args.data_dir, args.gt_dir, 'training',
         args.num_bins, sensor_size
     )
 
-    test_dataset = PolarizationEventDataset(
-        args.data_dir, args.gt_dir, 'test',
+    val_dataset = EventsToPolDataset(
+        args.data_dir, args.gt_dir, 'validation',
         args.num_bins, sensor_size
     )
 
     train_loader = DataLoader(dataset=train_dataset, batch_size=2, num_workers=4, shuffle=True)
-    test_loader = DataLoader(dataset=test_dataset, batch_size=2, num_workers=4, shuffle=False)
+    val_loader = DataLoader(dataset=val_dataset, batch_size=2, num_workers=4, shuffle=False)
 
-    print(f'Training scenes: {len(train_dataset)}  |  Val scenes: {len(test_dataset)}')
+    print(f'Training scenes: {len(train_dataset)}  |  Val scenes: {len(val_dataset)}')
 
     for epoch in range(start_epoch, args.num_epochs + 1):
         model.train()
@@ -247,7 +223,7 @@ def main(args):
         val_loss_total = 0.0
 
         with torch.no_grad():
-            for batch in test_loader:
+            for batch in val_loader:
                 voxel = batch['voxel']
                 gt = batch['gt'].to(device)
 
@@ -255,7 +231,7 @@ def main(args):
 
                 val_loss_total += compute_loss(pred, gt).item()
 
-        avg_val_loss = val_loss_total / len(test_loader)
+        avg_val_loss = val_loss_total / len(val_loader)
 
         print(f'Epoch {epoch}: train_loss={avg_loss:.5f}  val_loss={avg_val_loss:.5f}')
 
@@ -274,14 +250,18 @@ def main(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Finetune ET-Net for polarization reconstruction')
     parser.add_argument('--data_dir', default='data/',
-                        help='Root data dir (must contain training/ and test/ subdirs)')
+                        help='Root data dir (must contain training/ and validation/ subdirs; a '
+                             'test/ subdir may also exist but is never read here -- it is held '
+                             'out for a single eval.py run on the final chosen checkpoint)')
     parser.add_argument('--gt_dir', default='gt_labels/',
-                        help='Root GT dir (must contain training/ and test/ subdirs)')
+                        help='Root GT dir (must contain training/ and validation/ subdirs; see '
+                             '--data_dir)')
     parser.add_argument('--output_dir', default='checkpoints/',
                         help='Directory to save finetuned checkpoints')
     parser.add_argument('--num_epochs', type=int, default=20)
-    parser.add_argument('--num_bins', type=int, default=600,
-                        help='Number of temporal bins per voxel (must match pretrained model)')
+    parser.add_argument('--num_bins', type=int, default=180,
+                        help='Number of phase bins per voxel (must match pretrained model; 180 '
+                             'bins = 1 per degree of the 180 deg polarizer sweep)')
     parser.add_argument('--lr', type=float, default=5e-4,
                         help='Learning rate for Adam')
     parser.add_argument('--weight_decay', type=float, default=0.0,

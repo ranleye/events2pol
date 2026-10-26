@@ -301,6 +301,9 @@ default output dirs (`data/indoor_50/gt_duplicates`, `data/indoor_50/recording_h
 yet as of this writing -- both scripts were last run to scratch locations, not regenerated at the
 new paths.
 
+The training-data-prep pipeline these scenes feed into is documented in **Training data
+preparation (`indoor_50`)** below.
+
 **Settled registration recipe (E11):** GT **DoLP**, not intensity; event heatmap denoising
 **disabled**; explicit, narrow `--min-scale`/`--max-scale`/`--min-center-x`/`--max-center-x`/
 `--min-center-y`/`--max-center-y` bounds derived from a handful of visually-inspected reference
@@ -404,6 +407,149 @@ saved to disk rather than one interactive `plt.show()` run. Needs the Metavision
 
 ---
 
+## Training data preparation (`indoor_50`)
+
+Turns the curated, still-raw `indoor_50` scenes (`data/indoor_50/indoor_50_events/scene_I<N>/`:
+`rotation.raw`, `positions.npy`, `ts_samples.npy`, `other_data.csv`, no `static.raw` -- the
+`record_sweep.py` single-period layout) into the final, rotation-augmented, phase-voxel-ready
+training set under `data/indoor_50/`, in three stages: an SDK-dependent phase/crop extraction
+stage, an SDK-free rotation-augmentation stage, and an SDK-free train/validation/test split stage.
+
+Unlike the rest of the training pipeline (`raw_to_cropped_events.py` -> `register.py` ->
+`train_polarization_new.py`), which bins events by elapsed **time** (only a good phase proxy
+because the rotation stage moves at roughly constant angular velocity), this pipeline computes
+each event's true **phase** (interpolated LP angle) directly from the time-synced position log --
+both more principled and the only representation for which "rolling the bins" to simulate an AoP
+shift is exact (see `utils/phase_voxel.py` below).
+
+### `events2pol/raw_to_phase_cropped_events.py` — Complete
+Expensive, SDK-dependent stage. Needs the Metavision SDK (reads `.raw`) -- run in
+`.venv-metavision` with OpenEB's `setup_env.sh` sourced.
+
+For one scene: time-syncs `positions.npy`/`ts_samples.npy` via `eval_bias_configs.convert_positions()`,
+streams `rotation.raw` once across 4 native-sensor crop windows (`CROP_WINDOWS`) via
+`eval_bias_configs.load_raw_events_in_boxes()`, interpolates each kept event's LP-angle phase
+(`np.interp` against the synced position series, the same pattern `eval_bias_configs.evaluate_patch()`
+uses), and **explicitly drops** (a real boolean mask, not just a histogram-range exclusion) every
+event whose phase falls outside the scene's own 180 deg period of interest
+`[start_angle, start_angle + 180)`.
+
+- `CROP_WINDOWS`: `cropL` (native-sensor `x in [0,640), y in [120,600)`, 640(W)x480(H)), `cropR`
+  (`x in [640,1280), y in [120,600)`, same shape), `cropA` (`x in [80,560), y in [40,680)`,
+  480(W)x640(H), centered in the left half of the sensor width), `cropB` (`x in [720,1200),
+  y in [40,680)`, same shape, centered in the right half). `cropL`/`cropR` keep their aspect ratio
+  under rotation (feed the 0/180 deg augmentation pair downstream); `cropA`/`cropB` are
+  pre-rotation (width/height swapped relative to `cropL`/`cropR`) since a 90 deg rotation swaps
+  them back to the same final 640x480 shape (feed the +/-90 deg pair downstream). Geometry
+  confirmed with the dataset owner via rendered rectangle previews -- see
+  `plot_phase_crop_windows.py` below.
+- Reuses the scene's own already-fitted **full-sensor** registration
+  (`crop_height`/`center_x`/`center_y`, GT pixel units) from `check_registration.py`'s
+  `registration_report.csv` (`load_scene_registration()`), rather than re-running a registration
+  search per crop window: `register.apply_registration(..., target_hw=register_sweep.SENSOR_HW)`
+  resamples GT once onto the full 1280x720 sensor grid, and each window's own GT is then a plain
+  numpy slice of that grid (no second resize needed, since every window is an exact pixel
+  sub-rectangle of the already-registered full-sensor array).
+- `eval_bias_configs.find_scene_files()` cannot be reused here, since it requires `static.raw`,
+  which `indoor_50` scenes don't have; files are located by name directly.
+- Output per scene, in `data/indoor_50/indoor_50_phase_cropped/scene_I<N>/`: `<window>.hdf5` (for
+  `window` in `cropL`/`cropR`/`cropA`/`cropB`) -- `'events'` dataset `(N,4)` uint32
+  `[t_us, x, y, p]` (`t_us` left as **absolute** device-clock time, for debuggability; `x,y`
+  crop-local 0-indexed) plus a sibling `'phase_deg'` dataset `(N,)` float32 (each kept event's
+  interpolated LP angle), and file attrs `start_angle`, `window`, `scene`, `crop_box` -- and
+  `<window>_gt.npy`, `(2, H_win, W_win)` float32 `[DoLP, AoP_rad]`, `AoP_rad in [0, pi)`.
+
+### `events2pol/augment_phase_cropped_events.py` — Complete
+Cheap, pure-numpy stage (no Metavision SDK or torch import). Turns each scene's 4 per-window files
+from `raw_to_phase_cropped_events.py` into the 8 final rotation-augmented training variants (4
+windows x 2 rotations each): `cropL`/`cropR` each produce a `rot0` (identity) and `rot180` (`k=2`)
+variant, `cropA`/`cropB` each produce a `rotp90` (`k=1`, CCW) and `rotn90` (`k=-1`, CW) variant.
+
+- `rotate_events_xy()` remaps crop-local event `(x, y)` under the exact transform `np.rot90(array,
+  k)` applies to a `(height, width)` array (derived and verified against `np.rot90` directly),
+  keeping events and the GT array pixel-registered.
+- GT DoLP/AoP are rotated via `np.rot90(..., k)` directly on the raw radians array -- safe without
+  `register.apply_registration()`'s sin/cos trick, since a rot90 only permutes already-sampled
+  pixels and never interpolates across the 0/pi wrap the way a resize would.
+- AoP additive shift: `0` for `rot0`/`rot180` (a 180 deg rotation is congruent to 0 mod pi), `+pi/2`
+  for both `rotp90` and `rotn90` (+90 and -90 deg are congruent mod 180, so both directions give
+  the same AoP shift even though their spatial rotation -- and hence pixel content -- differs).
+- The same shift (in degrees) is added to every event's `phase_deg` -- this **is** the "roll the
+  bins by `num_bins/2`" augmentation from `utils/phase_voxel.py`'s circular kernel, implemented as
+  a cheap per-event addition rather than ever materializing and rolling a dense voxel array (see
+  that module for the equivalence). `t_us` is rebased to start at 0.
+- Output, flat, under `data/indoor_50/indoor_50_events_aug/` and `indoor_50_gt_aug/`:
+  `scene_I<N>_<window>_<rotation>.{hdf5,npy}` (e.g. `scene_I4_cropA_rotp90.hdf5`) -- 400 files each
+  for the 50-scene dataset. Filenames are deliberately **flat and never end in `_trimmed.hdf5`**:
+  `EventsToPolDataset`'s `_SCENE_VARIANT_RE` (below) treats a `_trimmed.hdf5` file as a bias-setting
+  variant sharing one GT file with its siblings, which would be wrong here -- every one of these 8
+  variants has its own distinct GT, never a shared one.
+
+### `events2pol/utils/phase_voxel.py` — Complete
+`build_phase_voxel(x, y, phase_deg, p, start_angle, num_bins, sensor_size)`: turns phase-tagged
+events into a `(num_bins, H, W)` voxel grid, mirroring `events_to_voxel_torch`'s structure (one bin
+per loop iteration, scattered via `events_to_image_torch`, stacked at the end) but with a
+**circular** temporal-bilinear kernel instead of one clamped to `[0, num_bins-1]`: `phase_norm =
+(phase_deg - start_angle) / 180 * num_bins`, and each bin's weight comes from the circular
+distance `d = phase_norm - bi`, wrapped via `d -= num_bins * round(d / num_bins)` into
+`[-num_bins/2, num_bins/2)`, so events near both ends of the 180 deg period contribute to bin 0 and
+bin `num_bins - 1` together. This wraparound is exactly what makes `augment_phase_cropped_events.py`'s
+"add a constant to `phase_deg`" trick equivalent to building the un-shifted voxel and rolling it
+along its bin axis (verified numerically to float32 precision) -- the physical basis for the
+rotation augmentation's AoP-shift simulation. `num_bins=180` is recommended (one bin per degree,
+matching the sweep's own angular resolution; keeps the bin-roll-by-90-for-a-pi/2-shift identity
+exact and integral).
+
+### `events2pol/plot_phase_crop_windows.py` — Complete
+Diagnostic tool, not part of the data path: saves one PNG per scene showing the 4
+`raw_to_phase_cropped_events.CROP_WINDOWS` as colored, labeled rectangles over both the scene's
+registered GT DoLP and its first-period event heatmap (full 1280x720 sensor frame), reusing
+`register_sweep.first_period_counts()`/`heatmap_from_counts()` and
+`register.load_and_average_gt()`/`apply_registration()`. For the dataset owner's own visual review
+of the crop geometry (confirmed against rendered previews before the full 50-scene run) and of
+whether `cropA`/`cropB`'s extra vertical margin captures meaningfully different content from
+`cropL`/`cropR`, given their overlapping x-ranges. Needs the Metavision SDK.
+
+### `events2pol/split_indoor50_scenes.py` — Complete
+Splits the 50 kept scenes into training/validation/test, stratified by rig-mount group (Group A =
+scene index <= 50, the closer-distance rig, 26 scenes, more parallax expected; Group B = index >
+50, the farther, reset rig, 24 scenes -- see E11 in `experiments.md`), and materializes the
+subset-directory layout `EventsToPolDataset` expects via **symlinks** to the existing augmented
+files (no event/GT data duplicated on disk). Needs no Metavision SDK or torch.
+
+- `SPLIT_COUNTS`: confirmed allocation is training 18A+18B (exactly balanced), validation 4A+3B,
+  test 4A+3B (validation and test both lean slightly toward Group A, consistently, since 26 > 24).
+  All 8 variants of a scene always land in the same split, since they're the same physical capture
+  and splitting them would leak information.
+- `classify_scene_groups()` reads group membership live from the scene directory names/indices
+  (not hardcoded), so a changed scene count is caught (`stratified_split()` raises if the counts no
+  longer match `SPLIT_COUNTS`) rather than silently mis-splitting.
+- `stratified_split()` shuffles each group independently with a seeded `random.Random(seed)`
+  before slicing (`--seed`, default 0) -- re-running with a different seed is the way to get a
+  different candidate split; no code change needed.
+- Output, in `--output_dir` (default `data/indoor_50/splits/`): `scene_split_manifest.csv` (one
+  row per scene: `scene, group, split`), plus `events/{training,validation,test}/*.hdf5` and
+  `gt/{training,validation,test}/*.npy` (symlinks into `indoor_50_events_aug`/`indoor_50_gt_aug`).
+  `materialize_split()` clears each split subdirectory before repopulating, so re-running with a
+  new seed doesn't leave stale symlinks from a previous split behind.
+- **Chosen split** (`--seed 1`, as of this writing): training 288 files, validation 56, test 56.
+  `--seed 0`'s manifest/stats were kept alongside for comparison (`*_seed0.csv`/`*_seed0.png`
+  in `data/indoor_50/splits/`) -- see E12 in `experiments.md`.
+
+### `events2pol/check_split_dolp_distribution.py` — Complete
+Sanity-checks (not a pass/fail test) that GT DoLP looks similarly distributed across the three
+splits `split_indoor50_scenes.py` produces. Needs no Metavision SDK or torch -- plain
+`numpy`/`matplotlib` over the GT `.npy` files.
+
+- `load_split_dolp()` pools DoLP (channel 0) pixels from **every** `.npy` file in one split
+  directory -- i.e. every variant actually used in that split, not deduplicated across the
+  `rot0`/`rot180` or `rotp90`/`rotn90` pairs that share the same DoLP pixel *values* under a
+  spatial permutation (each is still a distinct training example).
+- Output: prints per-split pixel count, mean, median, std; saves one overlaid, density-normalized
+  histogram PNG (`--output`, default `data/indoor_50/splits/dolp_distribution_check.png`).
+
+---
+
 ## Model, training, inference, evaluation
 
 ### `events2pol/events2pol_unet/model/model.py` — Complete
@@ -420,14 +566,29 @@ downstream as DoLP, `sin(2*AoP)`, and `cos(2*AoP)`.
 ### `events2pol/train_polarization_new.py` — Complete
 Trains `UNet_v2`.
 
-- `PolarizationEventDataset` reads cropped V2E-schema `.hdf5` files, converts events to voxel
-  grids with `events_to_voxel_torch`, and pairs each file with its scene's GT `.npy`. Files
-  named `scene_{number}_{extra}_trimmed.hdf5` map to the GT file `scene_{number}`, so bias
-  variants of a scene share one GT file while remaining separate training examples.
+- `EventsToPolDataset` (formerly `PolarizationEventDataset`, renamed when its voxelization was
+  rewritten -- see below) reads phase-tagged, flat V2E-schema `.hdf5` files (as written by
+  `augment_phase_cropped_events.py`) and converts events to voxel grids with
+  `utils/phase_voxel.build_phase_voxel()` -- binning by interpolated LP-angle **phase**, not
+  elapsed time, since the events come from a controlled polarizer sweep and phase is both more
+  principled and (via `build_phase_voxel()`'s circular wraparound) augmentation-compatible. Each
+  `.hdf5`'s own basename (without extension) is both its scene/variant name and the GT filename it
+  must match 1:1: unlike the older bias-variant convention, every rotation-augmented variant has
+  its own distinct GT, never one shared across variants of the same physical scene, so discovery
+  needs no scene-grouping regex.
+- `--num_bins` default is 180 (one phase bin per degree of the 180 deg sweep), down from the old
+  600 time-bins default -- not comparable across the rewrite, since the binned quantity changed
+  from elapsed time to phase.
+- Trains against the `'training'` subset and evaluates `'validation'` every epoch (`val_loss` in
+  the printed/saved-checkpoint metrics); **never reads `'test'`**, which is reserved for a single
+  `eval.py` run on whichever checkpoint is chosen from the validation-loss curve (checkpoint
+  selection itself is manual -- every epoch's checkpoint records its own `avg_val_loss`, and
+  nothing here auto-picks a "best" one).
 - `plot_grad_flow()` writes per-layer average-gradient plots during training.
 
 ### `events2pol/eval.py` — Complete
-Evaluates a checkpoint against the test set and writes `eval_results.csv` (one row per scene) and
+Evaluates a checkpoint against the test set (the `'test'` subset of `EventsToPolDataset`, the only
+script that reads it) and writes `eval_results.csv` (one row per scene) and
 prediction-versus-ground-truth visualizations including difference images. AoP is recovered as
 `0.5 * atan2(sin, cos)` for both prediction and GT, giving mod-pi symmetric angular error.
 
@@ -463,9 +624,12 @@ in a hardcoded directory and plots both against epoch number.
 ### `events2pol/events2pol_unet/events_contrast_maximization/` — Complete
 Vendored third-party contrast-maximization code (Stoffregen et al.).
 
-- `utils/event_utils.py`: event-array helpers. `events_to_voxel_torch()` is the function the
-  training and inference scripts use; the rest (voxel variants, timestamp images, flow warping,
-  HDF5 readers, hot-pixel masking) is unused by this project.
+- `utils/event_utils.py`: event-array helpers. `events_to_voxel_torch()` is a time-based
+  voxelizer; `infer_and_visualize.py` still uses it directly, but `train_polarization_new.py`'s
+  `EventsToPolDataset` now voxelizes by phase instead, via `utils/phase_voxel.build_phase_voxel()`
+  (which reuses this module's `events_to_image_torch()` as its own per-bin scatter primitive). The
+  rest of this module (voxel variants, timestamp images, flow warping, HDF5 readers, hot-pixel
+  masking) is unused by this project.
 - `utils/objectives.py`, `utils/warps.py`, `utils/events_cmax.py`: contrast-maximization
   objective functions, warp models, and optimization drivers. Not used by this project.
 

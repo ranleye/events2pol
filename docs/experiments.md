@@ -570,6 +570,139 @@ ad hoc Python/shell, not saved scripts; the exact fitted values are recorded in 
 `data/indoor_50/registration/scene_I<N>/registration_report.csv` for every one of the 74 collected
 scenes.
 
+### E12. Phase-aware rotation-augmentation pipeline for `indoor_50` (2026-10-22 to 2026-10-23)
+
+**Question.** Can the 50 kept `indoor_50` scenes be turned into a rotation-augmented training set
+(4 spatial crops x 2 rotations each = 8 examples per scene) whose event representation bins by
+true polarizer phase rather than elapsed time, while preserving the physical relationship between
+measured AoP and scene geometry under each rotation?
+
+**Procedure.**
+1. Designed and built `raw_to_phase_cropped_events.py` (time-syncs positions, interpolates each
+   event's LP-angle phase, explicitly restricts to `[start_angle, start_angle+180)`, crops 4
+   native-sensor windows -- `cropL`/`cropR`/`cropA`/`cropB`, see `src_overview.md`'s "Training data
+   preparation" section for exact geometry -- and resamples GT once onto the full sensor via each
+   scene's existing `check_registration.py` fit) and `augment_phase_cropped_events.py` (pure-numpy
+   rotation augmentation: `rot0`/`rot180` from `cropL`/`cropR`, `rotp90`/`rotn90` from
+   `cropA`/`cropB`, with the matching AoP/phase shift). Crop geometry for the `cropA`/`cropB` pair
+   was iterated twice with the dataset owner via rendered ASCII previews before being fixed.
+2. Built `utils/phase_voxel.py`'s `build_phase_voxel()`, a circular-wraparound analog of
+   `events_to_voxel_torch()`, so that adding a constant to an event's phase before voxelizing is
+   exactly equivalent to rolling the un-shifted voxel along its bin axis (the mechanism the +/-90
+   deg augmentation's AoP shift relies on).
+3. Verified, on synthetic data: `rotate_events_xy()` matches `np.rot90` exactly for all 4 rotation
+   cases (307,200 pixels checked per case); the AoP-shift identities (`rot180` unchanged, `rotp90`/
+   `rotn90` both `+pi/2 mod pi`); `build_phase_voxel(phase_deg + 90)` equals
+   `torch.roll(build_phase_voxel(phase_deg), num_bins/2)` to float32 precision; and the circular
+   wraparound itself (an event just before the period end contributes to both the last bin and bin
+   0). Also ran an end-to-end smoke test (fabricated stage-(a)-style inputs through stage (b) and
+   `EventsToPolDataset`) before touching real data.
+4. Dry run on `scene_I4` (both stages), then crop-window diagnostic plots
+   (`plot_phase_crop_windows.py`) for 25 of 50 scenes (every other scene by index) for the dataset
+   owner's own visual review of crop placement and of whether `cropA`/`cropB` (which overlaps
+   `cropL`/`cropR` in x-range) captures meaningfully different content.
+5. Full run: `raw_to_phase_cropped_events.py` then `augment_phase_cropped_events.py` over all 50
+   kept scenes (not the 24 excluded-for-parallax scenes).
+
+**Results.**
+- Stage (a) (SDK-dependent, ~25-40 min total): all 50 scenes processed with zero errors or skips,
+  22.0-39.8M events per crop window per scene.
+- Stage (b) (pure numpy): wrote all 400 final files (50 x 8) with zero errors.
+- Dataset-discovery check (`EventsToPolDataset` against the full 400-file output): all 400
+  variants discovered, all variant names and GT paths unique (no GT-sharing collisions, unlike the
+  older bias-variant convention), spot-checked `__getitem__` calls all produced finite
+  `(180, 480, 640)` voxels and `(3, 480, 640)` GT tensors.
+- Crop-window plots: geometry confirmed correct by inspection (scene_I4's plot showed the 4
+  rectangles landing exactly where specified); `cropA`/`cropB` content-diversity judgment was left
+  to the dataset owner rather than evaluated automatically.
+
+**Takeaways.**
+- Binning by phase instead of time is a strict improvement even before considering augmentation,
+  since it removes the implicit assumption (inherited from the older `raw_to_cropped_events.py` ->
+  `register.py` pipeline) that the rotation stage moves at constant angular velocity.
+- `--num_bins` dropped from the old time-based default (600) to 180 (one per degree of the 180 deg
+  sweep) by design -- the two are not directly comparable, since the binned quantity itself
+  changed.
+- The per-event phase-shift trick (rather than materializing and rolling a dense voxel per
+  variant) keeps `num_bins` a train-time choice and keeps the on-disk files in the project's
+  existing flat, inspectable event-file convention rather than introducing a new dense-tensor
+  format.
+
+**Reproducible:** yes -- `raw_to_phase_cropped_events.py` (needs `.venv-metavision` +
+OpenEB's `setup_env.sh` sourced) then `augment_phase_cropped_events.py` (pure numpy), both with no
+`--scenes` filter, reproduce the full 400-file `indoor_50_events_aug`/`indoor_50_gt_aug` output
+from `data/indoor_50/indoor_50_events`/`indoor_50_gt`/`registration`.
+
+### E13. Train/validation/test split for `indoor_50`, with a GT DoLP distribution check (2026-10-26)
+
+**Question.** How should the 400-file augmented `indoor_50` dataset (E12) be split into
+training/validation/test such that (a) no scene's 8 variants are separated across splits, (b) the
+two rig-mount groups (Group A: scene index <= 50, closer/more-parallax rig, 26 scenes; Group B:
+index > 50, farther/reset rig, 24 scenes -- E11) are represented roughly equally within each split,
+and (c) GT DoLP looks similarly distributed across the three splits?
+
+**Procedure.**
+1. Built `split_indoor50_scenes.py`: classifies each scene into Group A/B by index, draws a
+   seeded-random split stratified by group (dataset owner's confirmed allocation: training
+   18A+18B, validation 4A+3B, test 4A+3B -- train exactly 50/50, validation and test both leaning
+   slightly toward Group A since 26 > 24), writes a manifest, and symlinks the existing augmented
+   files into the resulting `training`/`validation`/`test` subdirectories (no data duplicated).
+2. Built `check_split_dolp_distribution.py`: pools every split's GT DoLP pixels (across all 8
+   variants of every scene in that split -- i.e. exactly what the model trains/validates/tests on)
+   and reports mean/median/std plus an overlaid density histogram per split.
+3. Ran the split with `--seed 0` (the script's default), then the DoLP check.
+4. The seed-0 result showed validation and test visibly offset from each other and from training
+   (see Results); re-ran step 1 with `--seed 1` and re-checked, archiving the seed-0 manifest/plot/
+   stats alongside (`*_seed0.csv`/`*_seed0.png` in `data/indoor_50/splits/`) for comparison, per
+   the dataset owner's request.
+5. Updated `train_polarization_new.py` to train against `'training'` and evaluate `'validation'`
+   each epoch (previously it evaluated on `'test'` every epoch, mislabeling the result
+   `avg_val_loss` -- a pre-existing issue this fixes in passing); `'test'` is no longer read by
+   this script at all, reserved for a single `eval.py` run on whichever checkpoint is chosen from
+   the validation-loss curve.
+
+**Results** (GT DoLP pixel statistics, pooled per split):
+
+| seed | split | n_pixels | mean | median | std |
+|---|---|---|---|---|---|
+| 0 | training | 88,473,600 | 0.1159 | 0.1037 | 0.0680 |
+| 0 | validation | 17,203,200 | 0.1030 | 0.0925 | 0.0578 |
+| 0 | test | 17,203,200 | 0.1244 | 0.1072 | 0.0830 |
+| 1 | training | 88,473,600 | 0.1165 | 0.1036 | 0.0701 |
+| 1 | validation | 17,203,200 | 0.1133 | 0.0991 | 0.0696 |
+| 1 | test | 17,203,200 | 0.1115 | 0.1011 | 0.0640 |
+
+- Seed 0: validation's mean/std (0.1030/0.0578) and test's (0.1244/0.0830) bracket training's
+  (0.1159/0.0680) on opposite sides, and the three overlaid histograms showed a visibly uneven
+  mode height between validation and test.
+- Seed 1: all three splits agree closely on mean, median, and std, and the histograms overlap
+  almost everywhere.
+- Both seeds satisfy the group-allocation and no-leakage constraints exactly by construction
+  (verified: 288/56/56 files, 18A+18B/4A+3B/4A+3B, zero scene overlap between any two splits) --
+  only the DoLP-distribution sanity check distinguished them.
+- A 1-epoch training smoke run against the seed-1 split confirmed the `train_polarization_new.py`
+  wiring (`Training scenes: 288  |  Val scenes: 56`, reading `'training'`/`'validation'`, not
+  `'test'`) and that real batches process through the phase-voxel -> model -> loss pipeline
+  correctly.
+
+**Takeaways.**
+- Group-stratified sampling alone does not guarantee similar GT DoLP distributions when the
+  holdout splits are small (7 scenes each) -- scene-to-scene DoLP variation at that sample size can
+  dominate. Checking the pooled distribution after the fact and re-seeding is a cheap, effective
+  fix: because `split_indoor50_scenes.py`'s selection is entirely seed-driven (no other source of
+  randomness, no manual curation), finding a better split costs one re-run, not new code.
+- `--seed 1` is the adopted split as of this writing. The `--seed 0` manifest and DoLP check are
+  kept (not deleted) specifically for this seed-to-seed comparison; they are not a second
+  candidate dataset in active use.
+- Fixing the pre-existing "evaluates on test every epoch" issue in `train_polarization_new.py` was
+  incidental to building the validation split, not a separately-scoped bug fix -- it fell directly
+  out of needing a real `'validation'` subset to put somewhere the old `'test'`-sourced loader was.
+
+**Reproducible:** yes -- `split_indoor50_scenes.py --seed 1` deterministically reproduces the
+chosen split from `data/indoor_50/indoor_50_events`/`indoor_50_events_aug`/`indoor_50_gt_aug`;
+`check_split_dolp_distribution.py` reproduces the DoLP statistics/plot from the resulting
+`data/indoor_50/splits/gt/`.
+
 ---
 
 ## Planned

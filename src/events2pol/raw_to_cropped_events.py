@@ -15,10 +15,11 @@ Input:
       an earlier version of record_sweep.py). Untrimmed originals are ignored, matching
       register.py's group_scene_variants() convention.
 Output:
-    - output_dir: Center-cropped .hdf5 files in the flat V2E schema PolarizationEventDataset
-      reads (single 'events' dataset, shape (N,4) uint32, columns [t_us, x, y, p]), one per
-      input file, with the same basename (extension swapped .raw -> .hdf5) so downstream
-      filename-based scene grouping keeps working unchanged.
+    - output_dir: Center-cropped .hdf5 files in the flat V2E schema (single 'events' dataset,
+      shape (N,4) uint32, columns [t_us, x, y, p]), one per input file, with the same basename
+      (extension swapped .raw -> .hdf5) so downstream filename-based scene grouping keeps working
+      unchanged. Not readable by EventsToPolDataset (train_polarization_new.py), which expects the
+      phase-tagged schema augment_phase_cropped_events.py produces instead.
 """
 
 import argparse
@@ -85,8 +86,8 @@ def crop_raw_to_target(input_raw_path, target_hw=TARGET_HW, delta_t=1_000_000):
 
 def write_v2e_hdf5(t, x, y, p, output_path):
     """
-    Writes events in the flat V2E-style schema PolarizationEventDataset expects: a single
-    'events' dataset, shape (N, 4) uint32, columns [t_us, x, y, p] (p in {0, 1}).
+    Writes events in the flat V2E-style schema: a single 'events' dataset, shape (N, 4) uint32,
+    columns [t_us, x, y, p] (p in {0, 1}).
     """
     events = np.stack([
         t.astype(np.uint32),
