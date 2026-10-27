@@ -222,6 +222,83 @@ def open_biased_device(manual_biases):
     set_biases(device, **manual_biases)
     return device
 
+def load_bias_file(device, bias_file_path):
+    """
+    Parses a Prophesee .bias file (lines of the form '<value> % <bias_name>', with optional
+    '%'-prefixed header lines) and applies each entry through the device's I_LL_Biases facility.
+
+    This mirrors the format read by HAL's own I_LL_Biases::load_from_file
+    (hal/cpp/src/facilities/i_ll_biases.cpp), which is not exposed through the Python bindings
+    (only set/get/get_all_biases/get_bias_info are bound), hence reimplementing the parsing here.
+    """
+    if not bias_file_path.lower().endswith(".bias"):
+        raise ValueError(f"Expected a '.bias' file, got '{bias_file_path}'")
+
+    i_ll_biases = device.get_i_ll_biases()
+    if i_ll_biases is None:
+        raise RuntimeError("Device does not expose an I_LL_Biases facility")
+
+    with open(bias_file_path, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("%"):
+                continue  # skip header/comment lines
+
+            value_str, sep, bias_name = line.partition("%")
+            value_str = value_str.strip()
+            bias_name = bias_name.strip()
+            if not sep or not value_str or not bias_name:
+                raise ValueError(f"Malformed line in bias file '{bias_file_path}': '{line}'")
+
+            value = int(value_str, 16) if value_str.lower().startswith("0x") else int(value_str)
+
+            bias_info = i_ll_biases.get_bias_info(bias_name)
+            if not bias_info.is_modifiable():
+                continue
+            i_ll_biases.set(bias_name, value)
+
+def print_bias_trace_summary(bias_log_path, max_wait_s=3.0, poll_interval_s=0.2):
+    """
+    Prints the bias-register lines (factory default, current value, diff from default, and valid
+    offset range) from the native HAL trace log at bias_log_path. The HAL plugin emits one such
+    line per register automatically at device-open time (showing the factory-default/power-on
+    state) and again for each register touched by I_LL_Biases.set() (showing the read-back value
+    that actually landed), as long as the caller has configured the native HAL logger to write to
+    bias_log_path via the MV_LOG_LEVEL=TRACE/MV_LOG_FILE env vars before opening the device -- no
+    current script does this (the setup previously lived in now-deleted temp_record.py); a caller
+    wiring this in again would need to reinstate it.
+
+    Bias-set commands appear to be processed over USB via a background thread -- I_LL_Biases.set()
+    returns once the command is queued, not once the hardware round-trip (and its trace line) has
+    completed -- so the file can still be gaining lines for a moment after set_biases() returns,
+    even though each line is flushed to disk as soon as it's actually written. Polls for up to
+    max_wait_s, stopping early once the matched line count stops changing across two checks.
+    """
+    def read_bias_lines():
+        if not os.path.exists(bias_log_path):
+            return []
+        with open(bias_log_path, "r", errors="replace") as f:
+            return [line.strip() for line in f if "register name:" in line]
+
+    deadline = time.time() + max_wait_s
+    bias_lines = read_bias_lines()
+    while time.time() < deadline:
+        time.sleep(poll_interval_s)
+        new_lines = read_bias_lines()
+        if new_lines == bias_lines:
+            break  # stabilized -- no new lines arrived over the last poll_interval_s
+        bias_lines = new_lines
+
+    if not bias_lines:
+        print(f"-- No bias register trace lines found in {bias_log_path} after waiting "
+              f"{max_wait_s}s -- check the file directly --")
+        return
+
+    print(f"-- Bias register trace (factory default / current value / diff / valid offset range), "
+          f"from {bias_log_path} --")
+    for line in bias_lines:
+        print(f"   {line}")
+
 def save_recording_data(config_dir, positions, ts_samples, other_data: dict):
     """
     Saves the non-event outputs of a rotation recording into config_dir: positions.npy,

@@ -2,8 +2,10 @@
 Script for evaluating bias sweep recordings.
 
 Evaluates every configuration directory of a sweep written by sweep_bias_configs.py, for a set
-of patch sets chosen with select_patches.py. Reads .raw recordings with the Metavision SDK, so it
-must run in the events2pol conda environment.
+of patch sets (see set_bounding_boxes()'s docstring for the expected JSON schema -- previously
+produced by the now-deleted interactive tool select_patches.py; an existing patch-sets JSON file
+is still a valid input, but there is currently no script to create a new one). Reads .raw
+recordings with the Metavision SDK, so it must run in the events2pol conda environment.
 
 Only events inside the patch sets' bounding boxes are kept in memory (see
 load_raw_events_in_boxes()); a full-sensor rotation recording would otherwise need tens of GB.
@@ -33,6 +35,9 @@ from pathlib import Path
 
 import numpy as np
 
+from events2pol.utils.array_utils import finite_summary, patch_mask, phase_angle_deg, split_on_off
+from events2pol.utils.motion_utils import stepper_counts_to_angle_deg
+
 # Microseconds per second. The EVK4 reports event timestamps in microseconds, so this is the
 # scale factor between the camera's timestamp domain and host wall-clock seconds.
 US_PER_S = 1_000_000
@@ -41,10 +46,6 @@ US_PER_S = 1_000_000
 # (~16.78 s). A decoder recovers absolute time by counting those wraps as it goes, and that count
 # lives only in the decoder's state -- it is never written to the file. See convert_positions().
 EVT3_WRAP_US = 2**24
-
-# BSC203-specific parameters (for converting raw stepper counts --> LP angle in degrees)
-MOTOR_STAGE_RATIO = 66
-MOTOR_FREV_STEP = 409_600
 
 # LP angle offset (LP zero angle in the stage's frame, determined via calibration). Currently not
 # applied -- see convert_positions().
@@ -257,13 +258,9 @@ def convert_positions(
         )
     position_arr[:, 0] -= n_from_first * EVT3_WRAP_US
 
-    # LP angle (in deg)
-    position_arr[:, 1] = (position_arr[:, 1] * 360) / (
-        MOTOR_STAGE_RATIO * MOTOR_FREV_STEP
-    )
+    # LP angle (in deg), unwrapped in case the logged angle wraps
+    position_arr[:, 1] = stepper_counts_to_angle_deg(position_arr[:, 1])
     # position_arr[:,1] -= LP_ANGLE_OFFSET
-    # Unwrap in case the logged angle wraps
-    position_arr[:, 1] = np.unwrap(position_arr[:, 1], period=360)
     # Remove duplicate positions
     _, unique_indices = np.unique(position_arr[:, 1], return_index=True)
     # Assuming time column was sorted, this ensures that time column of new filtered array is
@@ -354,30 +351,6 @@ def load_raw_events_in_boxes(
 
     events = np.concatenate(chunks, axis=0)
     return events, {"t_first": t_first, "t_last": t_last, "num_events": num_events}
-
-
-def split_on_off(events):
-    """
-    Separate an event array into ON and OFF event arrays.
-    """
-    return events[events["p"] == 1], events[events["p"] == 0]
-
-
-def patch_mask(
-    events: np.ndarray, patch_x: int, patch_y: int, patch_size: int
-) -> np.ndarray:
-    """
-    Boolean mask selecting the events that fall inside a square patch.
-
-    The patch covers x in [patch_x, patch_x + patch_size) and y in [patch_y, patch_y + patch_size).
-    Each event array needs its own mask, since masks are indexed by event, not by pixel.
-    """
-    return (
-        (events["x"] >= patch_x)
-        & (events["x"] < patch_x + patch_size)
-        & (events["y"] >= patch_y)
-        & (events["y"] < patch_y + patch_size)
-    )
 
 
 def hot_pixel_masks(
@@ -979,19 +952,6 @@ def evaluate_scene(
     }
 
 
-def phase_angle_deg(c1):
-    """
-    Phase angle of a fundamental coefficient, in degrees over [0, 180).
-
-    np.fft.rfft uses exp(-2j*pi*j*k/B). With bin j at angle 180*j/B from the period start, a
-    waveform A*cos(2*(theta - phi)) gives c1 = (A*B/2) * exp(-2j*phi), so phi = -angle(c1) / 2.
-
-    This equals the AoP only up to a constant offset and a direction convention, neither of which
-    has been calibrated against ground truth yet. Accepts scalars or arrays; NaN stays NaN.
-    """
-    return (np.rad2deg(-np.angle(c1)) / 2.0) % 180.0
-
-
 def patch_spectra(patch_metrics: dict, k_min: int = FLOOR_K_MIN) -> dict:
     """
     Reconstructs and transforms every rotation of one patch.
@@ -1136,16 +1096,6 @@ def analyze_patch_set(set_metrics: list, k_min: int = FLOOR_K_MIN) -> dict:
         "patch_phase_deg": patch_phase,
         "patch_phase_deviation_deg": patch_phase_deviation,
     }
-
-
-def finite_summary(values, reduce) -> float:
-    """
-    Reduces the finite entries of values (any shape); NaN if there are none, without numpy's
-    all-NaN warning.
-    """
-    values = np.asarray(values, dtype=float).ravel()
-    values = values[np.isfinite(values)]
-    return float(reduce(values)) if values.size else float("nan")
 
 
 # Columns of bias_metrics.csv, one row per (configuration, set).
@@ -1338,9 +1288,8 @@ def main(args):
     num_bins = 360  # Number of bins in a 180 deg rotation
     patch_size = 8  # Shared by every patch, so Q and SNR are comparable across sets
 
-    # Patch sets are chosen with select_patches.py. Each set maps a name to a list of patch
-    # origins (x, y), in full-sensor coordinates, that see the same polarization state; sets are
-    # evaluated independently of one another.
+    # Each patch set maps a name to a list of patch origins (x, y), in full-sensor coordinates,
+    # that see the same polarization state; sets are evaluated independently of one another.
     with open(args.patches, "r") as file:
         patch_sets = {
             name: [tuple(origin) for origin in origins]
@@ -1472,7 +1421,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--patches",
         required=True,
-        help="Patch sets json, as written by select_patches.py.",
+        help="Patch sets json (see module docstring for the expected schema).",
     )
     parser.add_argument(
         "--configs",

@@ -22,8 +22,9 @@ import matplotlib
 matplotlib.use("Agg")
 
 from events2pol.eval_bias_configs import find_config_dirs, load_scene_metadata
-from events2pol.register import _crop_and_resize, load_and_average_gt, save_comparison_plot
+from events2pol.register import load_and_average_gt, save_comparison_plot
 from events2pol.register_sweep import SENSOR_HW, first_period_counts, heatmap_from_counts
+from events2pol.utils.image_utils import crop_and_resize
 
 
 def main(args):
@@ -53,8 +54,8 @@ def main(args):
             gt_dolp, _, gt_intensity = load_and_average_gt(gt_path)
             gt_reference = gt_dolp if args.reference_channel == 'dolp' else gt_intensity
 
-            gt_registered = _crop_and_resize(gt_reference, args.crop_height, args.center_x,
-                                             args.center_y, SENSOR_HW)
+            gt_registered = crop_and_resize(gt_reference, args.crop_height, args.center_x,
+                                            args.center_y, SENSOR_HW)
             if gt_registered is None:
                 print(f"    SKIP: shared mapping falls outside {name}'s GT bounds")
                 continue

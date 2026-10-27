@@ -34,7 +34,7 @@ import matplotlib.cm as cm
 from skimage.metrics import structural_similarity as ssim
 from tqdm import tqdm
 
-from events2pol.train_polarization_new import EventsToPolDataset
+from events2pol.train import EventsToPolDataset
 from events2pol.events2pol_unet.model.model import UNet_v1 as model_arch
 from events2pol.utils.eval_utils import shift_aop_range, rmse, psnr, mae, mce, median_ce
 

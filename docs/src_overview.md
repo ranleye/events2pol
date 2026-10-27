@@ -92,8 +92,17 @@ motion, position/timestamp logging, bias control, and saving the non-event recor
   the `ts_samples` ((host_time, last_event_ts_us) pairs) `record_events()` filled in.
 - `record_events()` opens an `MTWindow`/`PeriodicFrameGenerationAlgorithm` preview, logs raw data
   to `log_path`, and stops on a timeout, a window close, Q/Escape, or `stopped_moving` being set
-  externally. Must run on the real main thread on macOS (Cocoa GUI calls from a background thread
-  hard-crash); callers invoke it directly rather than via `threading.Thread`.
+  externally. **Must run on the real main thread on macOS** (load-bearing): `MTWindow` is a
+  GLFW/Cocoa construct, and Cocoa GUI calls from a background thread hard-crash with `SIGTRAP`
+  ("NSUpdateCycleInitialize() is called off the main thread"), not a catchable Python exception --
+  callers invoke `record_events()` directly on the calling thread rather than via
+  `threading.Thread`; only `angle_sweep()`/`log_positions()`/`monitor_motion()` (no GUI calls) run
+  as background threads.
+- `load_bias_file()` (parses a Prophesee `.bias` file via `I_LL_Biases`, reimplemented in Python
+  since HAL's own `I_LL_Biases::load_from_file` isn't exposed through the Python bindings) and
+  `print_bias_trace_summary()` (prints the HAL bias register trace log) -- moved here from the
+  now-deleted `temp_record.py`. Library functions with no current caller; available for a future
+  CLI flag.
 - `set_biases()` applies any of the four bias values that aren't left `None`.
 - `open_biased_device()` opens a fresh HAL device (`initiate_device("")`) and applies
   `set_biases()` to it. **One device per recording is load-bearing (macOS):**
@@ -107,10 +116,11 @@ motion, position/timestamp logging, bias control, and saving the non-event recor
   (given by the caller as a dict) into a configuration directory. `other_data.csv` being written
   last is what makes it usable as `sweep_bias_configs.py`'s completion marker.
 
-### `events2pol/temp_record.py` — Complete
-Single manual recording with bias arguments and a duration argument. Also captures the
-Metavision HAL bias register trace (factory default, current value, difference, valid offset
-range) to a log file and prints it.
+### `events2pol/temp_record.py` — Removed
+Deleted (duplicated `record_utils.py`'s recording machinery as a standalone CLI). Its two
+functions not duplicated elsewhere -- `load_bias_file()` (parses a Prophesee `.bias` file via
+`I_LL_Biases`) and `print_bias_trace_summary()` (prints the HAL bias register trace log) -- were
+moved into `utils/record_utils.py` first, as library functions with no current caller.
 
 ### `events2pol/utils/calib.py` — Complete
 Module-level script with no functions. Moves the stage to a hardcoded angle, converts the raw
@@ -121,18 +131,17 @@ in the stage's frame.
 
 ## Event file conversion
 
-### `events2pol/raw_to_cropped_events.py` — Complete
-Converts trimmed `.raw` recordings to center-cropped `.hdf5` files.
+### `events2pol/raw_to_cropped_events.py` — Removed
+Deleted. Fully superseded by the phase-cropping pipeline (`phase_crop_and_augment.py`'s
+`phase-crop` subcommand), which produces phase-tagged crops directly from `.raw` instead of one
+fixed, time-based center crop. `convert_scenes_04_to_11.sh` (its only caller) was deleted
+alongside it.
 
-- Reads `.raw` through `EventsIterator` in `delta_t`-sized slices to bound memory.
-- Center-crops `(x, y)` to `TARGET_HW = (480, 640)` and rebases timestamps to start at 0.
-- Writes the flat V2E schema: a single `events` dataset of shape `(N, 4)` `uint32` with columns
-  `[t_us, x, y, p]`, gzip-compressed. Output basenames match the inputs.
-
-### `events2pol/raw_to_hdf5_sweep.py` — Complete
-Converts a bias sweep's `rotation.raw`/`static.raw` recordings (one pair per configuration
-subdirectory, as written by `sweep_bias_configs.py`) to full-sensor, flat V2E-schema `.hdf5`
-files. `eval_bias_configs.py` reads `.raw` only, so these files are not an input to it.
+### `events2pol/raw_to_hdf5_sweep.py` — Removed
+Deleted (no remaining caller). Historical record of what it did: converted a bias sweep's
+`rotation.raw`/`static.raw` recordings (one pair per configuration subdirectory, as written by
+`sweep_bias_configs.py`) to full-sensor, flat V2E-schema `.hdf5` files. `eval_bias_configs.py`
+reads `.raw` only, so these files were never an input to it.
 
 - No spatial crop and no timestamp rebasing, unlike `raw_to_cropped_events.py`: the output keeps
   full-sensor coordinates and the recorded, unshifted timestamp domain (`do_time_shifting=
@@ -159,7 +168,10 @@ files. `eval_bias_configs.py` reads `.raw` only, so these files are not an input
 ## Ground-truth handling and registration
 
 ### `events2pol/register.py` — Complete
-Registers FLIR polarization ground truth to the event data's field of view.
+Function library (no standalone CLI/pipeline stage of its own anymore -- see below) for
+registering FLIR polarization ground truth to an event-count heatmap's field of view. Consumed
+directly by `check_registration.py`, `register_sweep.py`, `apply_shared_registration.py`, and
+`phase_crop_and_augment.py`.
 
 - `compute_event_heatmap()` accumulates a 2-D event-count histogram over `(y, x)`, ignoring
   polarity.
@@ -167,40 +179,39 @@ Registers FLIR polarization ground truth to the event data's field of view.
   intensity.
 - Searches three parameters (crop height/scale, and the crop box's x/y center within the FLIR
   frame) by coarse grid search followed by a local continuous optimizer, maximizing mutual
-  information between the GT intensity crop and the median-filtered event heatmap. Both images
-  are `log1p`-compressed and max-normalized before scoring.
+  information (`utils/image_utils.mutual_information()`) between the GT reference crop and the
+  **raw** event heatmap (denoising it before scoring was tried via a `denoise_heatmap` flag and
+  found unnecessary -- that flag and its median-filter branch have been removed; scoring is always
+  against the raw heatmap now). Both images are `log1p`-compressed and max-normalized before
+  scoring.
 - `register_crop()` takes optional `min_crop_h`, `max_crop_h` (search range in GT pixels) and
   `num_heights` (coarse-grid steps). Left at `None`, the range comes from `MIN_CROP_SCALE` and
   `MAX_CROP_SCALE`, which are tuned for `TARGET_HW`. `max_crop_h` is always clamped to the
   largest box that fits inside the GT frame. `save_comparison_plot()` takes a `reference_label`
   for its titles (default `"Intensity"`). Both are used by `register_sweep.py`.
 - `register_crop()` also takes `num_positions` (default 16, the position-grid resolution per axis
-  at each coarse-grid height -- previously hardcoded) and `denoise_heatmap` (default `True`): with
-  `False`, MI is scored against the raw event heatmap instead of its median-filtered version, to
-  test whether the denoising step itself distorts the fit rather than just stripping impulsive
-  noise (see `check_registration.py` below). `save_comparison_plot()` takes the same
-  `denoise_heatmap` flag, which must match whatever `register_crop()` was called with so the
-  displayed MI score and joint histogram reflect what the search actually optimized.
+  at each coarse-grid height -- previously hardcoded).
 - `register_crop()` also takes `min_center_x`/`max_center_x`/`min_center_y`/`max_center_y` (all
   `None` by default, i.e. the full geometric range, same as before these existed) to narrow the
   center search below its default full-image range, and `powell_maxiter` (`None` by default, i.e.
   scipy's own default of `len(x0)*1000 = 3000`) to cap the Powell refinement stage's iterations
   (and 20x that in function evaluations). Narrowing the center range lets a fixed grid density
   resolve a known-good region more finely instead of wasting evaluations on ruled-out positions;
-  capping Powell bounds its worst-case runtime, which matters because a noisy, non-denoised
-  objective (`denoise_heatmap=False`) combined with a center/scale range tight enough that some
-  scene's true optimum sits at the boundary can make uncapped Powell take 20-90+ minutes per scene
-  instead of single-digit minutes (see E11 in experiments.md) -- a *broad*, unrestricted search does
-  not show this slowdown even with denoising disabled, so the pathology is specifically about tight
-  bounds plus a noisy objective together. When Powell's result scores higher than the coarse grid's,
-  it's used regardless of whether scipy considers the run formally "successful" (i.e. fully
-  converged) -- Powell tracks its best point throughout even when capped, so a capped/unconverged
-  run still returns something better than discarding it back to the coarse-grid point.
+  capping Powell bounds its worst-case runtime, which matters because a coarse point sitting right
+  at a tight center/scale bound can make uncapped Powell take far longer to decide it has
+  converged than on a smooth objective (see E11 in experiments.md). When Powell's result scores
+  higher than the coarse grid's, it's used regardless of whether scipy considers the run formally
+  "successful" (i.e. fully converged) -- Powell tracks its best point throughout even when capped,
+  so a capped/unconverged run still returns something better than discarding it back to the
+  coarse-grid point.
 - Multiple bias variants of the same scene are registered independently, then reconciled to one
   per-scene registration by taking the median of each parameter.
-- Outputs per scene: `{scene}.npy` (shape `(2, H, W)` `float32`, channel 0 DoLP, channel 1 AoP),
-  `{scene}.png` visualization, and `registration_report.csv`. With `--plot_comparison`, also
-  writes per-variant comparison images.
+- `crop_and_resize()` and `mutual_information()`, this module's own generic image/MI primitives,
+  now live in `utils/image_utils.py`, imported back here (and by every other consumer that needs
+  them) by name.
+- Its old `main()`/CLI and `group_scene_variants()` (which only existed to support it) have been
+  removed: they expected input produced by the now-deleted `raw_to_cropped_events.py`, and nothing
+  else called them. This file is now purely a function library.
 
 Has no Metavision SDK or torch dependency; reads event files with plain `h5py`.
 
@@ -229,8 +240,11 @@ median over configurations is insensitive to them. The consistency check counts 
 configuration, so a false fit sets `consistent` to false even when the median is correct. The
 `scene_b3` registration and its results are E1 in [experiments.md](experiments.md).
 
-### `events2pol/select_patches.py` — Complete
-Interactive matplotlib tool for choosing patch origins in full-sensor coordinates.
+### `events2pol/select_patches.py` — Removed
+Deleted. Historical record of what it did: an interactive matplotlib tool for choosing patch
+origins in full-sensor coordinates, consumed by `eval_bias_configs.py` as a patch-sets JSON file.
+An existing patch-sets file is still a valid input to `eval_bias_configs.py`; there is currently
+no script to create a new one.
 
 - Resamples GT DoLP and AoP onto the 1280x720 sensor grid with `apply_registration()`, using a
   `registration.json` from `register_sweep.py`. `apply_registration()` rounds the GT box to whole
@@ -272,9 +286,10 @@ it with the ROI marked.
   left-click as the origin and closes the window. The final visualization (saved to
   `FLIR_images/`) draws the resulting ROI as a rectangle on the full AoP image.
 
-### `events2pol/temp_find_lowest_dolp_region.py` — Complete
-Sweeps an 8x8 window across the DoLP image of a hardcoded FLIR capture and prints the
-coordinates of the window with the lowest mean DoLP. Used to select low-DoLP reference patches.
+### `events2pol/temp_find_lowest_dolp_region.py` — Removed
+Deleted (one-off, no remaining use). Historical record: swept an 8x8 window across the DoLP image
+of a hardcoded FLIR capture and printed the coordinates of the window with the lowest mean DoLP,
+to select low-DoLP reference patches.
 
 ---
 
@@ -296,16 +311,16 @@ data/indoor_50/
 (`rotation.raw`, `positions.npy`, `ts_samples.npy`, `other_data.csv`), not yet in the flat V2E
 `.hdf5` schema -- these scripts read `.raw` directly, so none of them perform or require a
 `.raw`-to-`.hdf5` conversion. Scripts' CLI defaults point at this layout
-(`data/indoor_50/indoor_50_events` etc.); `check_gt_duplicates.py`/`check_recording_health.py`'s
-default output dirs (`data/indoor_50/gt_duplicates`, `data/indoor_50/recording_health`) don't exist
-yet as of this writing -- both scripts were last run to scratch locations, not regenerated at the
-new paths.
+(`data/indoor_50/indoor_50_events` etc.); `check_gt_duplicates.py`/`check_recording_health.py`
+(both since removed -- see below) were last run to scratch locations, not the paths their
+defaults now point at, so their default output dirs (`data/indoor_50/gt_duplicates`,
+`data/indoor_50/recording_health`) never existed at those paths.
 
 The training-data-prep pipeline these scenes feed into is documented in **Training data
 preparation (`indoor_50`)** below.
 
-**Settled registration recipe (E11):** GT **DoLP**, not intensity; event heatmap denoising
-**disabled**; explicit, narrow `--min-scale`/`--max-scale`/`--min-center-x`/`--max-center-x`/
+**Settled registration recipe (E11):** GT **DoLP**, not intensity; explicit, narrow
+`--min-scale`/`--max-scale`/`--min-center-x`/`--max-center-x`/
 `--min-center-y`/`--max-center-y` bounds derived from a handful of visually-inspected reference
 scenes (ideally including both clearly-good and clearly-bad examples); `--num-scales 8
 --num-positions 20`; `--powell-maxiter 50`. This needs re-deriving (a broad, unrestricted search on
@@ -327,13 +342,10 @@ training crop, not full sensor. Needs the Metavision SDK (`.venv-metavision` + O
 - `--reference-channel` (`intensity`, default, or `dolp`): which GT channel to register against.
   Intensity is `register.py`'s own documented default rationale (event-count structure correlates
   with intensity structure better than DoLP for ordinary scenes); DoLP is what `indoor_50`
-  ultimately settled on, found to register noticeably better than intensity once combined with
-  `--no-denoise-heatmap` (E11).
-- `--no-denoise-heatmap`: scores MI against the raw event heatmap instead of the median-filtered
-  version `register_crop()` uses by default (see `register.py` above) -- tests whether the
-  denoising itself was distorting the fit. Settled on as part of `indoor_50`'s recipe, but combined
-  with a narrow center/scale range this can make Powell's refinement pathologically slow unless
-  `--powell-maxiter` is also set (E11) -- a broad/unrestricted search doesn't show this slowdown.
+  ultimately settled on, found to register noticeably better than intensity (E11). Scoring is
+  always against the raw event heatmap now -- `register_crop()`'s former `denoise_heatmap` option
+  (median-filtering the heatmap before scoring) was found unnecessary and has been removed, along
+  with this script's `--denoise-heatmap`/`--no-denoise-heatmap` flags.
 - `--num-positions`: position-grid density per axis in the coarse search (see `register.py`
   above). Raising it (along with `--num-scales`) fixed several scenes whose fit was landing
   exactly on the default 16x16 grid's own boundary rather than a real optimum -- but at a steep
@@ -348,7 +360,9 @@ training crop, not full sensor. Needs the Metavision SDK (`.venv-metavision` + O
   the center search below its default full-image range. Unset (the default) searches the full
   range, same as before these existed.
 - `--powell-maxiter` (`register.py`): caps Powell's refinement iterations/evaluations, bounding its
-  worst-case runtime at some cost in precision -- see the `--no-denoise-heatmap` entry above.
+  worst-case runtime at some cost in precision -- a coarse point sitting right at a tight
+  center/scale bound can otherwise make Powell's refinement pathologically slow (a broad,
+  unrestricted search doesn't show this slowdown).
 - Cross-scene consistency check: `--clean-range` names a scene-index range assumed to share one
   fixed mount configuration; its spread (reusing `register_sweep.py`'s `sensor_mapping()`/`np.ptp`
   formulas, aggregated across scenes rather than bias configs) calibrates the expected natural
@@ -371,37 +385,42 @@ two-group shared mapping for `indoor_50`; both were tried and abandoned in favor
 independent search with a tightly bounded range (see the settled recipe above) -- kept as a tool for
 this kind of check, not because `indoor_50` ended up using a shared mapping.
 
-### `events2pol/show_registration_images.py` — Complete
-Interactively displays one scene's full-size GT intensity and full-sensor event heatmap, one after
-the other (`plt.show()`, real display required), so their pixel coordinates can be read off the
-matplotlib toolbar by hovering -- for manually estimating the registration scale (GT px per sensor
-px) between two corresponding features, to narrow `check_registration.py`'s search range before
-running it. Needs the Metavision SDK and a real, non-headless display.
+### `events2pol/show_registration_images.py` — Removed
+Deleted (one-off visual tool, no remaining use). Historical record: interactively displayed one
+scene's full-size GT intensity and full-sensor event heatmap, one after the other (`plt.show()`,
+real display required), so their pixel coordinates could be read off the matplotlib toolbar by
+hovering -- for manually estimating the registration scale (GT px per sensor px) between two
+corresponding features, to narrow `check_registration.py`'s search range before running it.
 
-### `events2pol/check_gt_duplicates.py` — Complete
-Checks each scene's FLIR GT capture for a frame-grab bug: duplicate raw frames among the 25
-captured per scene, duplicate/non-monotonic frame timestamps, and clipped (saturated) frames.
+### `events2pol/check_gt_duplicates.py` — Removed
+Deleted (no remaining use; the duplicate-GT-frame issue it was built to investigate has not
+recurred). Historical record: checked each scene's FLIR GT capture for a frame-grab bug --
+duplicate raw frames among the 25 captured per scene, duplicate/non-monotonic frame timestamps,
+and clipped (saturated) frames.
 
-- Duplicate detection: hashes each frame's bytes (cheap candidate match), then confirms any hash
+- Duplicate detection: hashed each frame's bytes (cheap candidate match), then confirmed any hash
   match with `np.array_equal` (defensive against a hash collision). Verified against a deliberately
   planted duplicate before trusting a "zero found" result on the real data.
-- Saturation check is self-referential (fraction of pixels sitting at a frame's own max value, a
+- Saturation check was self-referential (fraction of pixels sitting at a frame's own max value, a
   clipping signal regardless of the sensor's actual bit depth, which isn't documented anywhere in
   this repo) rather than a fixed absolute threshold -- informational only, no pass/fail cutoff.
-- Zero Metavision SDK dependency, same as `register.py`'s own design -- plain h5py/numpy, runs in
+- Zero Metavision SDK dependency, same as `register.py`'s own design -- plain h5py/numpy, ran in
   the system Python.
 - Output: `gt_duplicate_report.csv`, one row per scene.
 
-### `events2pol/check_recording_health.py` — Complete
-Per-scene sanity check for the raw rotation recordings: did the stage sweep its intended angular
-range, and did the event rate stay sane over the *whole* recording (not just the first-period
-window `check_registration.py`'s registration uses)? Reuses `temp_bias_sweep_sanity_check.py`'s
-`pos_to_vel()` and stepper-count-to-angle constants directly, batched across scenes with plots
-saved to disk rather than one interactive `plt.show()` run. Needs the Metavision SDK.
+### `events2pol/check_recording_health.py` — Removed
+Deleted (no remaining use). Historical record: a per-scene sanity check for the raw rotation
+recordings -- did the stage sweep its intended angular range, and did the event rate stay sane
+over the *whole* recording (not just the first-period window `check_registration.py`'s
+registration uses)? Reused `temp_bias_sweep_sanity_check.py`'s `pos_to_vel()` and
+stepper-count-to-angle constants directly, batched across scenes with plots saved to disk rather
+than one interactive `plt.show()` run. That logic (positions -> deduped/unwrapped angle ->
+Gaussian-smoothed -> finite-difference velocity) has since been consolidated into
+`utils/motion_utils.load_and_smooth_positions()`, which has no current caller of its own but
+preserves the capability.
 
-- Flags `rate_exceeded` (max event rate >= 1e8, same threshold `temp_bias_sweep_sanity_check.py`
-  already prints a warning on) and `range_short` (angular range covered falls short of
-  `num_periods * 180` degrees, with slack for the sweep's padding).
+- Flagged `rate_exceeded` (max event rate >= 1e8) and `range_short` (angular range covered fell
+  short of `num_periods * 180` degrees, with slack for the sweep's padding).
 - Output: `recording_health_report.csv`, one row per scene, plus `<scene>_ang_pos.png` /
   `<scene>_ang_vel.png` per scene.
 
@@ -415,14 +434,23 @@ Turns the curated, still-raw `indoor_50` scenes (`data/indoor_50/indoor_50_event
 training set under `data/indoor_50/`, in three stages: an SDK-dependent phase/crop extraction
 stage, an SDK-free rotation-augmentation stage, and an SDK-free train/validation/test split stage.
 
-Unlike the rest of the training pipeline (`raw_to_cropped_events.py` -> `register.py` ->
-`train_polarization_new.py`), which bins events by elapsed **time** (only a good phase proxy
+Unlike the old, now-removed `raw_to_cropped_events.py` -> `register.py` -> `train.py` pipeline,
+which binned events by elapsed **time** (only a good phase proxy
 because the rotation stage moves at roughly constant angular velocity), this pipeline computes
 each event's true **phase** (interpolated LP angle) directly from the time-synced position log --
 both more principled and the only representation for which "rolling the bins" to simulate an AoP
 shift is exact (see `utils/phase_voxel.py` below).
 
-### `events2pol/raw_to_phase_cropped_events.py` — Complete
+### `events2pol/phase_crop_and_augment.py` — Complete (merged from raw_to_phase_cropped_events.py + augment_phase_cropped_events.py)
+Two subcommands in one file, `phase-crop` then `augment`, run in order but kept as two separate
+stages rather than fused into one in-memory pass -- `augment` is cheap/pure-numpy and meant to be
+re-run independently (e.g. a different rotation scheme) without re-paying `phase-crop`'s expensive
+`.raw` read. This narrows (without fully breaking) the project's usual discipline of keeping
+Metavision-SDK code in its own file: `augment` still runs with no SDK installed only because
+`eval_bias_configs.load_raw_events_in_boxes()`'s SDK import is function-local/lazy, not because of
+a file boundary anymore (see the module's own docstring for the full note).
+
+#### `phase-crop` subcommand (formerly raw_to_phase_cropped_events.py)
 Expensive, SDK-dependent stage. Needs the Metavision SDK (reads `.raw`) -- run in
 `.venv-metavision` with OpenEB's `setup_env.sh` sourced.
 
@@ -441,8 +469,8 @@ event whose phase falls outside the scene's own 180 deg period of interest
   under rotation (feed the 0/180 deg augmentation pair downstream); `cropA`/`cropB` are
   pre-rotation (width/height swapped relative to `cropL`/`cropR`) since a 90 deg rotation swaps
   them back to the same final 640x480 shape (feed the +/-90 deg pair downstream). Geometry
-  confirmed with the dataset owner via rendered rectangle previews -- see
-  `plot_phase_crop_windows.py` below.
+  confirmed with the dataset owner via rendered rectangle previews from the since-removed
+  `plot_phase_crop_windows.py` diagnostic tool (see below).
 - Reuses the scene's own already-fitted **full-sensor** registration
   (`crop_height`/`center_x`/`center_y`, GT pixel units) from `check_registration.py`'s
   `registration_report.csv` (`load_scene_registration()`), rather than re-running a registration
@@ -459,9 +487,9 @@ event whose phase falls outside the scene's own 180 deg period of interest
   interpolated LP angle), and file attrs `start_angle`, `window`, `scene`, `crop_box` -- and
   `<window>_gt.npy`, `(2, H_win, W_win)` float32 `[DoLP, AoP_rad]`, `AoP_rad in [0, pi)`.
 
-### `events2pol/augment_phase_cropped_events.py` — Complete
+#### `augment` subcommand (formerly augment_phase_cropped_events.py)
 Cheap, pure-numpy stage (no Metavision SDK or torch import). Turns each scene's 4 per-window files
-from `raw_to_phase_cropped_events.py` into the 8 final rotation-augmented training variants (4
+from the `phase-crop` subcommand into the 8 final rotation-augmented training variants (4
 windows x 2 rotations each): `cropL`/`cropR` each produce a `rot0` (identity) and `rot180` (`k=2`)
 variant, `cropA`/`cropB` each produce a `rotp90` (`k=1`, CCW) and `rotn90` (`k=-1`, CW) variant.
 
@@ -481,9 +509,9 @@ variant, `cropA`/`cropB` each produce a `rotp90` (`k=1`, CCW) and `rotn90` (`k=-
 - Output, flat, under `data/indoor_50/indoor_50_events_aug/` and `indoor_50_gt_aug/`:
   `scene_I<N>_<window>_<rotation>.{hdf5,npy}` (e.g. `scene_I4_cropA_rotp90.hdf5`) -- 400 files each
   for the 50-scene dataset. Filenames are deliberately **flat and never end in `_trimmed.hdf5`**:
-  `EventsToPolDataset`'s `_SCENE_VARIANT_RE` (below) treats a `_trimmed.hdf5` file as a bias-setting
-  variant sharing one GT file with its siblings, which would be wrong here -- every one of these 8
-  variants has its own distinct GT, never a shared one.
+  `register.py`'s old, now-removed scene-grouping convention treated a `_trimmed.hdf5` file as a
+  bias-setting variant sharing one GT file with its siblings, which would be wrong here -- every
+  one of these 8 variants has its own distinct GT, never a shared one.
 
 ### `events2pol/utils/phase_voxel.py` — Complete
 `build_phase_voxel(x, y, phase_deg, p, start_angle, num_bins, sensor_size)`: turns phase-tagged
@@ -493,22 +521,22 @@ per loop iteration, scattered via `events_to_image_torch`, stacked at the end) b
 (phase_deg - start_angle) / 180 * num_bins`, and each bin's weight comes from the circular
 distance `d = phase_norm - bi`, wrapped via `d -= num_bins * round(d / num_bins)` into
 `[-num_bins/2, num_bins/2)`, so events near both ends of the 180 deg period contribute to bin 0 and
-bin `num_bins - 1` together. This wraparound is exactly what makes `augment_phase_cropped_events.py`'s
-"add a constant to `phase_deg`" trick equivalent to building the un-shifted voxel and rolling it
+bin `num_bins - 1` together. This wraparound is exactly what makes `phase_crop_and_augment.py`'s
+`augment` subcommand's "add a constant to `phase_deg`" trick equivalent to building the un-shifted voxel and rolling it
 along its bin axis (verified numerically to float32 precision) -- the physical basis for the
 rotation augmentation's AoP-shift simulation. `num_bins=180` is recommended (one bin per degree,
 matching the sweep's own angular resolution; keeps the bin-roll-by-90-for-a-pi/2-shift identity
 exact and integral).
 
-### `events2pol/plot_phase_crop_windows.py` — Complete
-Diagnostic tool, not part of the data path: saves one PNG per scene showing the 4
-`raw_to_phase_cropped_events.CROP_WINDOWS` as colored, labeled rectangles over both the scene's
-registered GT DoLP and its first-period event heatmap (full 1280x720 sensor frame), reusing
+### `events2pol/plot_phase_crop_windows.py` — Removed
+Deleted (diagnostic tool, not part of the data path; no remaining use once the crop geometry was
+confirmed). Historical record: saved one PNG per scene showing the 4
+`CROP_WINDOWS` as colored, labeled rectangles over both the scene's registered GT DoLP and its
+first-period event heatmap (full 1280x720 sensor frame), reusing
 `register_sweep.first_period_counts()`/`heatmap_from_counts()` and
-`register.load_and_average_gt()`/`apply_registration()`. For the dataset owner's own visual review
-of the crop geometry (confirmed against rendered previews before the full 50-scene run) and of
-whether `cropA`/`cropB`'s extra vertical margin captures meaningfully different content from
-`cropL`/`cropR`, given their overlapping x-ranges. Needs the Metavision SDK.
+`register.load_and_average_gt()`/`apply_registration()`. Used for the dataset owner's own visual
+review of the crop geometry and of whether `cropA`/`cropB`'s extra vertical margin captures
+meaningfully different content from `cropL`/`cropR`, given their overlapping x-ranges.
 
 ### `events2pol/split_indoor50_scenes.py` — Complete
 Splits the 50 kept scenes into training/validation/test, stratified by rig-mount group (Group A =
@@ -536,17 +564,11 @@ files (no event/GT data duplicated on disk). Needs no Metavision SDK or torch.
   `--seed 0`'s manifest/stats were kept alongside for comparison (`*_seed0.csv`/`*_seed0.png`
   in `data/indoor_50/splits/`) -- see E12 in `experiments.md`.
 
-### `events2pol/check_split_dolp_distribution.py` — Complete
-Sanity-checks (not a pass/fail test) that GT DoLP looks similarly distributed across the three
-splits `split_indoor50_scenes.py` produces. Needs no Metavision SDK or torch -- plain
-`numpy`/`matplotlib` over the GT `.npy` files.
-
-- `load_split_dolp()` pools DoLP (channel 0) pixels from **every** `.npy` file in one split
-  directory -- i.e. every variant actually used in that split, not deduplicated across the
-  `rot0`/`rot180` or `rotp90`/`rotn90` pairs that share the same DoLP pixel *values* under a
-  spatial permutation (each is still a distinct training example).
-- Output: prints per-split pixel count, mean, median, std; saves one overlaid, density-normalized
-  histogram PNG (`--output`, default `data/indoor_50/splits/dolp_distribution_check.png`).
+### `events2pol/check_split_dolp_distribution.py` — Removed
+Deleted (one-off sanity check, no remaining use). Historical record: checked (not a pass/fail
+test) that GT DoLP looked similarly distributed across the three splits
+`split_indoor50_scenes.py` produces, pooling DoLP (channel 0) pixels from every `.npy` file in a
+split directory and plotting an overlaid, density-normalized histogram across splits.
 
 ---
 
@@ -563,12 +585,12 @@ downstream as DoLP, `sin(2*AoP)`, and `cos(2*AoP)`.
 - `UNet_v1`: four residual encoder stages (96/192/384/768 channels), 1536-channel bottleneck.
 - `UNet_v2`: three residual encoder stages (64/128/256 channels), 512-channel bottleneck.
 
-### `events2pol/train_polarization_new.py` — Complete
+### `events2pol/train.py` — Complete (renamed from train_polarization_new.py)
 Trains `UNet_v2`.
 
 - `EventsToPolDataset` (formerly `PolarizationEventDataset`, renamed when its voxelization was
   rewritten -- see below) reads phase-tagged, flat V2E-schema `.hdf5` files (as written by
-  `augment_phase_cropped_events.py`) and converts events to voxel grids with
+  `phase_crop_and_augment.py`'s `augment` subcommand) and converts events to voxel grids with
   `utils/phase_voxel.build_phase_voxel()` -- binning by interpolated LP-angle **phase**, not
   elapsed time, since the events come from a controlled polarizer sweep and phase is both more
   principled and (via `build_phase_voxel()`'s circular wraparound) augmentation-compatible. Each
@@ -576,6 +598,14 @@ Trains `UNet_v2`.
   must match 1:1: unlike the older bias-variant convention, every rotation-augmented variant has
   its own distinct GT, never one shared across variants of the same physical scene, so discovery
   needs no scene-grouping regex.
+- Discovery itself is a flat glob (`glob.glob(os.path.join(events_root, '*.hdf5'))` under
+  `data_dir/<subset>/`) paired by exact scene-name match against `gt_dir/<subset>/<scene_name>.npy`
+  -- scenes with no matching GT file are silently skipped, not errored, and there is no legacy
+  per-scene-subdirectory fallback. `self.scenes` entries are `(events_path, gt_path, scene_name)`
+  3-tuples -- `eval.py`'s per-scene output naming reads that 3rd element
+  (`test_dataset.scenes[idx][2]`) directly rather than deriving a name from
+  `os.path.dirname(events_path)`, which would collapse to one name for every file under this flat
+  layout and silently overwrite each other's output.
 - `--num_bins` default is 180 (one phase bin per degree of the 180 deg sweep), down from the old
   600 time-bins default -- not comparable across the rewrite, since the binned quantity changed
   from elapsed time to phase.
@@ -612,10 +642,10 @@ selected pixels returns `NaN`.
   radians.
 - `shift_aop_range()`: maps AoP from `[-pi/2, pi/2]` to `[0, pi)` for display.
 
-### `events2pol/infer_and_visualize.py` — Complete
-Runs a checkpoint on a single cropped V2E-schema `.hdf5` file and writes a DoLP/AoP
-visualization. No GT comparison. Reuses `register.py`'s event reading and visualization
-functions.
+### `events2pol/infer_and_visualize.py` — Removed
+Deleted (no remaining use). Historical record: ran a checkpoint on a single cropped V2E-schema
+`.hdf5` file and wrote a DoLP/AoP visualization, no GT comparison, reusing `register.py`'s event
+reading and visualization functions.
 
 ### `events2pol/utils/train_vs_val_loss.py` — Complete
 Module-level script with no functions. Reads `avg_loss` and `avg_val_loss` from every checkpoint
@@ -625,11 +655,23 @@ in a hardcoded directory and plots both against epoch number.
 Vendored third-party contrast-maximization code (Stoffregen et al.).
 
 - `utils/event_utils.py`: event-array helpers. `events_to_voxel_torch()` is a time-based
-  voxelizer; `infer_and_visualize.py` still uses it directly, but `train_polarization_new.py`'s
-  `EventsToPolDataset` now voxelizes by phase instead, via `utils/phase_voxel.build_phase_voxel()`
-  (which reuses this module's `events_to_image_torch()` as its own per-bin scatter primitive). The
-  rest of this module (voxel variants, timestamp images, flow warping, HDF5 readers, hot-pixel
-  masking) is unused by this project.
+  voxelizer; `EventsToPolDataset` (`train.py`) voxelizes by phase instead, via
+  `utils/phase_voxel.build_phase_voxel()` (which reuses this module's `events_to_image_torch()` as
+  its own per-bin scatter primitive). `events_to_voxel_torch()` itself has had no live caller
+  since `infer_and_visualize.py` (its last consumer) was removed; kept as-is since removing
+  vendored third-party code is out of scope. The rest of this module (voxel variants, timestamp
+  images, flow warping, HDF5 readers, hot-pixel masking) is unused by this project.
+  - **Device bug (fixed)**: `events_to_voxel_torch()`'s `zeros` tensor was originally created with
+    no device, so it crashed (`RuntimeError: ... cuda:0 and cpu`) the first time inference
+    actually ran on GPU rather than CPU -- nothing had exercised that path before. Fixed to take
+    `t_norm`'s device (`torch.zeros(t_norm.size(), device=t_norm.device)`).
+  - **Performance gotcha (not fixed -- inherent to this implementation)**: its temporal-bilinear
+    path re-scans and scatters the *entire* event array once per bin, i.e. **O(num_bins x
+    n_events)**, not windowed per bin. For a real recording (tens of millions of events) at
+    `num_bins=600` that's tens of billions of scatter-add ops -- near-instant on GPU, but can hang
+    for a very long time on CPU. No longer exercised by any current script (its last consumer,
+    `infer_and_visualize.py`, is removed), but would bite again if this voxelizer is ever reused
+    directly on a full recording.
 - `utils/objectives.py`, `utils/warps.py`, `utils/events_cmax.py`: contrast-maximization
   objective functions, warp models, and optimization drivers. Not used by this project.
 
@@ -642,7 +684,11 @@ Evaluates every configuration of a bias sweep for a set of patch sets and report
 (configuration, set).
 
 Reads `.raw` recordings only, as written by `sweep_bias_configs.py`, so it needs the Metavision
-SDK and the `events2pol` conda environment. Each configuration directory must contain
+SDK and the `events2pol` conda environment. The SDK import itself is kept function-local/lazy
+inside `load_raw_events_in_boxes()`, though, so the rest of this module imports cleanly without
+the SDK installed -- load-bearing for `phase_crop_and_augment.py`'s `augment` subcommand, which
+imports `convert_positions()`/`find_config_dirs()`/`load_scene_metadata()` from here but must
+stay importable with no SDK present. Each configuration directory must contain
 `rotation.raw`, `static.raw`, `positions.npy`, `ts_samples.npy`, and `other_data.csv`, matched by
 exact name. Other files in the directory, such as macOS `._*` files, are ignored.
 
@@ -697,8 +743,10 @@ histograms, which gives that patch a `|c1|` many times larger than its neighbour
 unrelated to the scene; see **Hot pixels** under **EVK4 Notes** for the measured behaviour and
 why a factor of 20 is not critical.
 
-**Running it.** `--input` is the sweep directory, `--patches` the json written by
-`select_patches.py`, `--configs` an optional glob selecting configuration directories, and
+**Running it.** `--input` is the sweep directory, `--patches` a patch-sets json file (schema
+documented in the module's own docstring -- previously produced by the now-deleted interactive
+tool `select_patches.py`; an existing file is still a valid input), `--configs` an optional glob
+selecting configuration directories, and
 `--output-dir` receives the outputs. Patch size is 8 and there are 360 bins per period, both set
 in `main()`. Each configuration is evaluated inside a `try`: `EventRateExceeded` gives status
 `rate_exceeded`, any other exception gives status `error`, and the run continues with the next
@@ -735,10 +783,11 @@ configuration. The terminal shows one line per set per configuration.
 - `find_scene_files()`: paths of the five per-configuration files, by exact name
   (`SCENE_FILES`). Raises if any is missing.
 - `load_scene_metadata()`: reads start angle, period count, and the four biases from the
-  single-row csv, as a dict. Also used by `register_sweep.py` and `select_patches.py`.
+  single-row csv, as a dict. Also used by `register_sweep.py` and `phase_crop_and_augment.py`.
 - `convert_positions()`: converts logged host times to the camera's timestamp domain in
-  microseconds using the median offset from `ts_samples`, converts raw stepper counts to
-  degrees, unwraps the angle at a 360-degree period, and removes duplicate angles.
+  microseconds using the median offset from `ts_samples`, converts raw stepper counts to degrees
+  (via `utils/motion_utils.stepper_counts_to_angle_deg()`), unwraps the angle at a 360-degree
+  period, and removes duplicate angles.
 
   `ts_samples` timestamps come from the live decoder, which counts EVT3's 24-bit timestamp wraps
   from the moment the device starts streaming. A recording file holds the encoded bytes only from
@@ -755,8 +804,9 @@ configuration. The terminal shows one line per set per configuration.
   events inside any box. Returns the kept events (a Metavision structured array with fields `t`,
   `x`, `y`, `p`) and the whole recording's first and last timestamps and event count, which the
   kept events cannot recover.
-- `split_on_off()`: splits an event array by polarity.
-- `patch_mask()`: boolean mask selecting events inside a square patch.
+- `split_on_off()`, `patch_mask()` (now defined in `utils/array_utils.py`, imported back here):
+  splits an event array by polarity, and a boolean mask selecting events inside a square patch,
+  respectively.
 - `hot_pixel_masks()`: per-pixel ON/OFF rotation counts over a time window for every patch of a
   set, and the hot-pixel mask derived from them (see **Hot-pixel masking** above).
 - `noise_rates()`: per-pixel ON and OFF noise rates from the static recording.
@@ -799,7 +849,7 @@ configuration. The terminal shows one line per set per configuration.
   hot-pixel masks over the span of the analyzed periods, and evaluates every patch. Returns the
   per-patch metrics per set, the metadata, the period edges and durations, the whole-recording
   event counts, and the per-pixel counts and masks.
-- `phase_angle_deg()`: `-angle(c1) / 2` in degrees over `[0, 180)`, the angle of a waveform
+- `phase_angle_deg()` (now defined in `utils/array_utils.py`, imported back here): `-angle(c1) / 2` in degrees over `[0, 180)`, the angle of a waveform
   `cos(2 * (theta - phi))` given numpy's DFT sign convention. It matches the AoP up to an offset
   and a direction convention that have not been calibrated against ground truth.
 - `patch_spectra()`: reconstructs and transforms every rotation of one patch. Returns `c1`,
@@ -811,30 +861,31 @@ configuration. The terminal shows one line per set per configuration.
   Also returns `Q`'s degrees of freedom, each patch's own `Q`, the list of skipped
   (patch, rotation) pairs, the set's phase angle, each patch's phase angle, and each patch's
   deviation from the set's phase angle.
-- `finite_summary()`, `csv_row()`, `write_arrays()`, `print_set_line()`: output helpers for
-  `main()`, producing the csv rows, the npz files, and the terminal lines described above.
+- `finite_summary()` (now defined in `utils/array_utils.py`, imported back here), `csv_row()`,
+  `write_arrays()`, `print_set_line()`: output helpers for `main()`, producing the csv rows, the
+  npz files, and the terminal lines described above.
 
-### `events2pol/temp_bias_sweep_sanity_check.py` — Complete
-Plots event rate and stage angular velocity for one bias sweep recording, to check for red
-flags before further analysis. Takes one configuration directory, from which it reads
-`rotation.raw` and `positions.npy`; it does not need the other three files.
-Converts stepper positions to degrees, unwraps, removes duplicate
-angles, smooths with a Gaussian filter whose width is specified in time and converted to samples
-using the recording's median sample spacing, then differentiates with a centered finite
-difference. Samples with zero time delta are returned as `NaN`.
+### `events2pol/temp_bias_sweep_sanity_check.py` — Removed
+Deleted (no remaining use). Historical record: plotted event rate and stage angular velocity for
+one bias sweep recording, to check for red flags before further analysis. Converted stepper
+positions to degrees, unwrapped, removed duplicate angles, smoothed with a Gaussian filter whose
+width was specified in time and converted to samples using the recording's median sample spacing,
+then differentiated with a centered finite difference (samples with zero time delta returned as
+`NaN`). This logic has been consolidated into `utils/motion_utils.load_and_smooth_positions()`,
+which has no current caller of its own but preserves the capability.
 
-### `events2pol/temp_bias_diagnostics.py` — Complete
-Compares a set of cropped V2E-schema `.hdf5` files (one per condition, such as one per bias
-value). Reports per file and per polarity:
-- total event count, duration, and rate in events per second;
-- coefficient of variation of the rate across time bins, as a flatness measure;
-- spatial concentration statistics identifying pixels firing near a rate ceiling.
+### `events2pol/temp_bias_diagnostics.py` — Removed
+Deleted (no remaining use). Historical record: compared a set of cropped V2E-schema `.hdf5` files
+(one per condition, such as one per bias value), reporting per file and per polarity total event
+count/duration/rate, a flatness measure (coefficient of variation of rate across time bins), and
+spatial concentration statistics identifying pixels firing near a rate ceiling. Its generic
+sorting/table-formatting helpers (`natural_sort_key()`, `format_cell()`, `print_table()`) have
+been moved into `utils/table_utils.py`, with no current caller of their own.
 
-Outputs a table to stdout, optionally a CSV, and optionally a rate-over-time comparison plot.
-
-### `events2pol/temp_heatmap.py` — Complete
-Reads every `.hdf5` file in a directory, computes a median-filtered event-count heatmap for
-each using `register.py`'s functions, and writes them side by side as one image.
+### `events2pol/temp_heatmap.py` — Removed
+Deleted (no remaining use). Historical record: read every `.hdf5` file in a directory, computed a
+median-filtered event-count heatmap for each using `register.py`'s functions, and wrote them
+side by side as one image.
 
 ---
 
@@ -1124,9 +1175,18 @@ Both settings were measured on the same file:
 | `True` | `9_704` us — the above minus the file's stored time-shift of `14_667_776` us |
 
 `True` rebases the recording to start near zero; `False` keeps the wrapped absolute value.
-Neither reproduces the live decoder's timestamps. `raw_to_cropped_events.py` uses `True` and
-rebases to zero anyway, so it is unaffected. Everything that correlates events to host time uses
-`False` and needs the wrap correction.
+Neither reproduces the live decoder's timestamps. The now-removed `raw_to_cropped_events.py` used
+`True` and rebased to zero anyway, so it was unaffected; `phase_crop_and_augment.py`'s `phase-crop`
+subcommand needs the absolute device-clock domain instead, so it reads with `False` (via
+`eval_bias_configs.load_raw_events_in_boxes()`) and relies on `convert_positions()`'s wrap
+correction. Everything that correlates events to host time uses `False` and needs the wrap
+correction.
+
+With `do_time_shifting=False` and no explicit `start_ts`, `EventsIterator` iterates from
+*absolute* device-clock zero, not the file's first event -- any file whose first event isn't near
+`ts=0` produces empty leading slices until the iterator catches up to where the recording
+actually starts. Code that reads `.t` off a slice (e.g. to get its first/last timestamp) must
+skip zero-size slices first, or it will index into an empty array.
 
 ### Live and file timestamps come from different decoders
 
@@ -1154,10 +1214,12 @@ an event count by `delta_t` therefore understates the rate for that last slice, 
 The itemsize matters for memory: the 900 million event recording in `data/orig_events/` occupies
 about 14 GB once held as one concatenated array. This is why
 `eval_bias_configs.load_raw_events_in_boxes()` keeps only the events inside the patch boxes of
-each slice, and why `raw_to_hdf5_sweep.py` writes each slice to disk as it is read.
+each slice, and why the now-removed `raw_to_hdf5_sweep.py` wrote each slice to disk as it was read.
 
-Sensor geometry from `get_size()` is `(720, 1280)` as `(height, width)`. `raw_to_cropped_events.py`
-center-crops this to `(480, 640)`.
+Sensor geometry from `get_size()` is `(720, 1280)` as `(height, width)`. The now-removed
+`raw_to_cropped_events.py` center-cropped this to `(480, 640)`;
+`phase_crop_and_augment.py`'s `phase-crop` subcommand instead crops 4 native-sensor windows
+(`CROP_WINDOWS`) directly out of the full `(720, 1280)` frame.
 
 ### Hot pixels
 

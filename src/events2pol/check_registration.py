@@ -44,10 +44,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from events2pol.eval_bias_configs import MAX_EVENT_RATE, find_config_dirs, load_scene_metadata
-from events2pol.register import (_crop_and_resize, load_and_average_gt, register_crop,
-                                 save_comparison_plot)
+from events2pol.register import load_and_average_gt, register_crop, save_comparison_plot
 from events2pol.register_sweep import (AT_BOUND_FRAC, SENSOR_HW, first_period_counts,
                                        heatmap_from_counts, sensor_mapping)
+from events2pol.utils.image_utils import crop_and_resize
 
 _SCENE_INDEX_RE = re.compile(r'(\d+)')
 
@@ -83,7 +83,6 @@ def check_scene(scene_dir, gt_path, args):
     crop_h, cx, cy, mi = register_crop(gt_reference, heatmap, target_hw=SENSOR_HW,
                                        min_crop_h=min_crop_h, max_crop_h=max_crop_h,
                                        num_heights=args.num_scales, num_positions=args.num_positions,
-                                       denoise_heatmap=args.denoise_heatmap,
                                        min_center_x=args.min_center_x, max_center_x=args.max_center_x,
                                        min_center_y=args.min_center_y, max_center_y=args.max_center_y,
                                        powell_maxiter=args.powell_maxiter)
@@ -108,12 +107,12 @@ def check_scene(scene_dir, gt_path, args):
     }
 
     if args.plot_comparison:
-        gt_registered = _crop_and_resize(gt_reference, crop_h, cx, cy, SENSOR_HW)
+        gt_registered = crop_and_resize(gt_reference, crop_h, cx, cy, SENSOR_HW)
         comparison_path = Path(args.output_dir) / f'{scene_dir.name}_comparison.png'
         save_comparison_plot(gt_registered, heatmap, comparison_path,
                              title_suffix=f' ({scene_dir.name})', gt_reference_full=gt_reference,
                              crop_height=crop_h, center_x=cx, center_y=cy, target_hw=SENSOR_HW,
-                             reference_label=reference_label, denoise_heatmap=args.denoise_heatmap)
+                             reference_label=reference_label)
 
     return result
 
@@ -319,15 +318,9 @@ if __name__ == '__main__':
                         help="Caps Powell's refinement iterations (and 20x that in function "
                             'evaluations), bounding its worst-case runtime at some cost in '
                             'precision. Unset uses scipy default (len(x0)*1000=3000), same as '
-                            'before this option existed -- on a noisy (--no-denoise-heatmap) '
-                            'objective or a coarse point sitting at a tight center bound, Powell '
-                            'can otherwise take 20-90+ minutes per scene instead of seconds')
-    parser.add_argument('--denoise-heatmap', dest='denoise_heatmap', action='store_true', default=True,
-                        help='Median-filter the event heatmap before MI scoring (default on)')
-    parser.add_argument('--no-denoise-heatmap', dest='denoise_heatmap', action='store_false',
-                        help='Score MI against the raw event heatmap instead of the median-'
-                            'filtered version, to test whether denoising itself is distorting '
-                            'the registration rather than just stripping impulsive noise')
+                            'before this option existed -- on a coarse point sitting at a tight '
+                            'center bound, Powell can otherwise take 20-90+ minutes per scene '
+                            'instead of seconds')
     parser.add_argument('--reference-channel', choices=['intensity', 'dolp'], default='intensity',
                         help='GT channel to register against. Intensity is the default (matches '
                             "register.py's own rationale: intensity structure correlates with "

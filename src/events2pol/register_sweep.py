@@ -35,8 +35,8 @@ import numpy as np
 
 from events2pol.eval_bias_configs import (BIAS_NAMES, MAX_EVENT_RATE, US_PER_S, convert_positions,
                                           find_config_dirs, load_scene_metadata)
-from events2pol.register import (_crop_and_resize, load_and_average_gt, register_crop,
-                                 save_comparison_plot)
+from events2pol.register import load_and_average_gt, register_crop, save_comparison_plot
+from events2pol.utils.image_utils import crop_and_resize
 
 # EVK4 sensor geometry, (H, W).
 SENSOR_HW = (720, 1280)
@@ -203,7 +203,7 @@ def main(args):
         })
 
         if args.plot_comparison:
-            gt_registered = _crop_and_resize(gt_dolp, crop_h, cx, cy, SENSOR_HW)
+            gt_registered = crop_and_resize(gt_dolp, crop_h, cx, cy, SENSOR_HW)
             save_comparison_plot(gt_registered, heatmap, output_dir / f'{name}_comparison.png',
                                  title_suffix=f' ({name})', gt_reference_full=gt_dolp,
                                  crop_height=crop_h, center_x=cx, center_y=cy,

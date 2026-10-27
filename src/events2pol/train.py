@@ -41,7 +41,7 @@ def plot_grad_flow(named_parameters, count, epoch):
 class EventsToPolDataset(Dataset):
     """
     Loads phase-tagged, flat V2E-schema event HDF5 files and paired GT polarization labels, as
-    written by augment_phase_cropped_events.py.
+    written by phase_crop_and_augment.py's augment stage.
 
     Each item is one (scene, crop window, rotation) training example:
       - 'voxel': (num_bins, H, W) phase-voxel tensor (see utils/phase_voxel.build_phase_voxel)

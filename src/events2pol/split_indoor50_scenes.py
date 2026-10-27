@@ -1,7 +1,7 @@
 """
 Splits the 50 kept indoor_50 scenes into train/validation/test subdirectories, stratified by the
 rig-mount group a scene belongs to, and materializes the subset-directory layout EventsToPolDataset
-(train_polarization_new.py) expects via symlinks to the existing augmented files -- no event/GT
+(train.py) expects via symlinks to the existing augmented files -- no event/GT
 data is duplicated on disk.
 
 Group A/B (docs/experiments.md E11): Group A is scene index <= 50, the closer-distance rig
@@ -17,7 +17,7 @@ symlinks existing files.
 Input:
     - events_dir: scene subdirectories (only their names/indices are used, to classify Group A/B)
     - events_aug_dir, gt_aug_dir: the 400 flat augmented files (indoor_50_events_aug/_gt_aug), as
-      written by augment_phase_cropped_events.py
+      written by phase_crop_and_augment.py's augment stage
 Output (in output_dir):
     - scene_split_manifest.csv: one row per scene (scene, group, split)
     - events/{training,validation,test}/*.hdf5, gt/{training,validation,test}/*.npy: symlinks into

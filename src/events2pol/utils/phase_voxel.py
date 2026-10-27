@@ -1,6 +1,6 @@
 """
 Phase-based voxelization, for events already tagged with their interpolated LP (polarizer) angle
-(see raw_to_phase_cropped_events.py), as an alternative to events_to_voxel_torch's time-based
+(see phase_crop_and_augment.py's phase-crop stage), as an alternative to events_to_voxel_torch's time-based
 binning (events2pol_unet/events_contrast_maximization/utils/event_utils.py).
 
 A rotation recording's event-arrival time is only a proxy for LP angle, and a slightly biased one
@@ -37,7 +37,7 @@ def build_phase_voxel(x, y, phase_deg, p, start_angle, num_bins, sensor_size, de
     instead of one end being clamped to a boundary bin's full weight. The wrap is correct for any
     real-valued phase_deg, not just values already inside [start_angle, start_angle + 180) -- a
     constant angle shift added to phase_deg before calling this (the rotation-augmentation "roll
-    the bins" trick -- see augment_phase_cropped_events.py) does not need to be re-wrapped into
+    the bins" trick -- see phase_crop_and_augment.py's augment stage) does not need to be re-wrapped into
     that range first, and is exactly equivalent to building the un-shifted voxel and then rolling
     it circularly along its bin axis.
 
