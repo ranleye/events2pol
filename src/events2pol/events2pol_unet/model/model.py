@@ -6,40 +6,52 @@ import torch.nn.functional as F
 Input: (1, num_bins, H, W)
 """
 
+
 class EncoderBlock(nn.Module):
     def __init__(self, input_dim, output_dim, conv_kernel_size=3, conv_padding=1):
         super().__init__()
 
-        self.conv_1 = nn.Conv2d(input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
-        self.conv_2 = nn.Conv2d(output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
+        self.conv_1 = nn.Conv2d(
+            input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
+        self.conv_2 = nn.Conv2d(
+            output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
     def forward(self, x):
-        
+
         x = F.relu(self.conv_1(x))
         skip = F.relu(self.conv_2(x))
         pooled = self.pool(skip)
 
         return skip, pooled
-    
+
+
 class EncoderBlockRes(nn.Module):
-    def __init__(self, input_dim, output_dim, conv_kernel_size=3, conv_padding=1, num_groups=0):
+    def __init__(
+        self, input_dim, output_dim, conv_kernel_size=3, conv_padding=1, num_groups=0
+    ):
         super().__init__()
-        
+
         if num_groups > 0:
             self.norm_1 = nn.GroupNorm(num_groups, output_dim)
             self.norm_2 = nn.GroupNorm(num_groups, output_dim)
         else:
             self.norm_1 = nn.Identity()
             self.norm_2 = nn.Identity()
-        
+
         self.res = nn.Conv2d(input_dim, output_dim, kernel_size=1)
-        self.conv_1 = nn.Conv2d(input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
-        self.conv_2 = nn.Conv2d(output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
+        self.conv_1 = nn.Conv2d(
+            input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
+        self.conv_2 = nn.Conv2d(
+            output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
 
     def forward(self, x):
-        
+
         res = self.res(x)
         x = self.norm_1(self.conv_1(x))
         x = F.relu(x)
@@ -48,19 +60,33 @@ class EncoderBlockRes(nn.Module):
         pooled = self.pool(skip)
 
         return skip, pooled
-    
+
+
 class DecoderBlock(nn.Module):
-    def __init__(self, input_dim, output_dim, skip_dim=None, conv_kernel_size=3, conv_padding=1):
+    def __init__(
+        self, input_dim, output_dim, skip_dim=None, conv_kernel_size=3, conv_padding=1
+    ):
         super().__init__()
 
-        skip_dim = output_dim if skip_dim is None else skip_dim       # assume 2*output_dim channels after concatenation
-        self.conv_1 = nn.Conv2d(input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
-        self.conv_2 = nn.Conv2d(output_dim + skip_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
-        self.conv_3 = nn.Conv2d(output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
+        skip_dim = (
+            output_dim if skip_dim is None else skip_dim
+        )  # assume 2*output_dim channels after concatenation
+        self.conv_1 = nn.Conv2d(
+            input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
+        self.conv_2 = nn.Conv2d(
+            output_dim + skip_dim,
+            output_dim,
+            kernel_size=conv_kernel_size,
+            padding=conv_padding,
+        )
+        self.conv_3 = nn.Conv2d(
+            output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
 
     def forward(self, skip, x):
 
-        x = F.interpolate(x, size=skip.shape[-2:], mode='bilinear', align_corners=False)
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
         x = F.relu(self.conv_1(x))
         x = torch.cat([x, skip], dim=1)
         x = F.relu(self.conv_2(x))
@@ -68,8 +94,17 @@ class DecoderBlock(nn.Module):
 
         return out
 
+
 class DecoderBlockRes(nn.Module):
-    def __init__(self, input_dim, output_dim, skip_dim=None, conv_kernel_size=3, conv_padding=1, num_groups=0):
+    def __init__(
+        self,
+        input_dim,
+        output_dim,
+        skip_dim=None,
+        conv_kernel_size=3,
+        conv_padding=1,
+        num_groups=0,
+    ):
         super().__init__()
 
         if num_groups > 0:
@@ -80,16 +115,27 @@ class DecoderBlockRes(nn.Module):
             self.norm_1 = nn.Identity()
             self.norm_2 = nn.Identity()
             self.norm_3 = nn.Identity()
-        
-        skip_dim = output_dim if skip_dim is None else skip_dim       # assume 2*output_dim channels after concatenation
+
+        skip_dim = (
+            output_dim if skip_dim is None else skip_dim
+        )  # assume 2*output_dim channels after concatenation
         self.res = nn.Conv2d(input_dim, output_dim, kernel_size=1)
-        self.conv_1 = nn.Conv2d(input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
-        self.conv_2 = nn.Conv2d(output_dim + skip_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
-        self.conv_3 = nn.Conv2d(output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding)
+        self.conv_1 = nn.Conv2d(
+            input_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
+        self.conv_2 = nn.Conv2d(
+            output_dim + skip_dim,
+            output_dim,
+            kernel_size=conv_kernel_size,
+            padding=conv_padding,
+        )
+        self.conv_3 = nn.Conv2d(
+            output_dim, output_dim, kernel_size=conv_kernel_size, padding=conv_padding
+        )
 
     def forward(self, skip, x):
 
-        x = F.interpolate(x, size=skip.shape[-2:], mode='bilinear', align_corners=False)
+        x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
         res = self.res(x)
         x = self.norm_1(self.conv_1(x))
         x = F.relu(x)
@@ -101,11 +147,12 @@ class DecoderBlockRes(nn.Module):
 
         return out
 
+
 class UNet_v1(nn.Module):
     def __init__(self, num_bins):
         super().__init__()
         # - Encoder -
-        
+
         # (1) input: full resolution, 600 channels
         self.enc_1 = EncoderBlockRes(num_bins, 96, num_groups=8)
 
@@ -158,12 +205,13 @@ class UNet_v1(nn.Module):
 
         return out
 
+
 class UNet_v2(nn.Module):
     def __init__(self, num_bins):
         super().__init__()
         # - Encoder -
-        
-        # (1) input: full resolution, 600 channels
+
+        # (1) input: full resolution, num_bins channels
         self.enc_1 = EncoderBlockRes(num_bins, 64, num_groups=8)
 
         # (2) input: downsampled by 2, 64 channels
@@ -208,4 +256,3 @@ class UNet_v2(nn.Module):
         out = self.outconv(x)
 
         return out
-
