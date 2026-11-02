@@ -424,6 +424,75 @@ preserves the capability.
 - Output: `recording_health_report.csv`, one row per scene, plus `<scene>_ang_pos.png` /
   `<scene>_ang_vel.png` per scene.
 
+### `events2pol/check_hot_pixels.py` — Complete
+
+Checks whether `indoor_50`'s training events show the hot pixels described in **Hot pixels**
+under **EVK4 Notes** below, since that section's "none in the patches at OFF = -10" was measured
+on the `scene_b3` sweep, a different recording session, while `indoor_50` was recorded at the same
+OFF = -10 (confirmed per-scene via `other_data.csv`'s `bias_diff_off`). Needs no Metavision SDK or
+torch -- only h5py/numpy, plus `CROP_WINDOWS`/`ROTATION_VARIANTS`/`rotate_events_xy()` from
+`phase_crop_and_augment.py` and `HOT_PIXEL_FACTOR` from `eval_bias_configs.py`, both importable
+without the SDK.
+
+- **Method:** per-pixel ON/OFF event counts over the first `--window-fraction` (default 0.5) of
+  each file by timestamp (events are stored in non-decreasing time order, so this is a contiguous
+  prefix, read without loading the rest of the file), compared against `--hot-pixel-factor`
+  (default `eval_bias_configs.HOT_PIXEL_FACTOR`, 20) times the per-polarity median count over the
+  full 640x480 frame (floored at 1) -- the same test `hot_pixel_masks()` applies per-patch, just
+  applied to a whole frame instead of an 8x8 patch. Scans every training scene's
+  `cropL_rot0`/`cropR_rot0` files directly (together they tile the full sensor at native
+  resolution, with no coordinate remapping needed), then cross-checks `--cropab-scenes` (default
+  5) scenes' `cropA`/`cropB` `rotp90`/`rotn90` files, whose stored (post-rotation) coordinates are
+  mapped back to pre-rotation local coordinates by inverting `rotate_events_xy()` (call it with the
+  post-rotation shape and the negated `k` -- a +/-90 degree rotation is its own group inverse under
+  negation) and from there to full-sensor coordinates via each window's own `CROP_WINDOWS` offset,
+  so a hot pixel found via cropA/cropB lands in the same coordinate frame as one found via
+  cropL/cropR and the two can be cross-checked in their region of sensor overlap. Detections are
+  then merged by full-sensor `(x, y)`.
+- **Finding (`--cropab-scenes 5`, the default):** 81 distinct full-sensor pixel locations,
+  persisting at the same coordinates across nearly every scene scanned -- not scene content, since
+  cropA/cropL and cropB/cropR each independently found the same sensor-space pixels in their
+  overlapping region (31/40 and 19/23 respectively, on the default scene sample -- exact counts
+  depend on which scenes `--cropab-scenes` happens to sample). All fire in the OFF polarity only, at a
+  near-constant ~100,000-120,000 events/sec (inter-event-interval coefficient of variation around
+  0.05 for the large majority) -- confirmed against a direct boolean recount, not just the
+  vectorized one, for one pixel.
+- Unlike `eval_bias_configs.py`'s bias-sweep path, `phase_crop_and_augment.py`/`train.py`'s
+  training pipeline applies no hot-pixel masking: `build_phase_voxel()` sums raw polarity-weighted
+  events per phase bin with no magnitude limit, so at a hot pixel's location every bin sits in the
+  thousands (-3,034 to -8,298 measured on one pixel, one file) against a typical pixel's hundredths
+  -- a fixed, scene-independent outlier baked into the same ~81 locations of every
+  training/validation/test example.
+- **Output (`--output`, default `data/indoor_50/hot_pixels.csv`):** one row per distinct
+  full-sensor hot-pixel location --
+  - `x_sensor`, `y_sensor`: full 1280x720 sensor coordinates (not crop-local), as mapped above.
+  - `polarity`: always `OFF` -- no ON-polarity candidate survived the count threshold in practice.
+  - `found_via_windows`: `;`-joined set of crop windows (`cropL`/`cropR`/`cropA`/`cropB`) this
+    location was detected through, across all scenes and rotation variants scanned.
+  - `n_scenes_detected`: number of distinct scenes in which this sensor location was flagged, via
+    any window.
+  - `scenes_scanned_for_this_pixel`: the scan's own denominator for `n_scenes_detected` -- the
+    total number of training scenes if `found_via_windows` includes `cropL`/`cropR` (scanned for
+    every scene), else `--cropab-scenes` (since a location found only via `cropA`/`cropB` was never
+    checked against the other scenes).
+  - `detection_rate`: `n_scenes_detected / scenes_scanned_for_this_pixel`.
+  - `confidence`: `high` if `detection_rate >= 0.9` and the median interval CV (below) is `< 1.0`,
+    `medium` if `detection_rate >= 0.4`, else `low`. A location detected in nearly every scanned
+    instance at a near-constant rate is the clearest hot-pixel signature; a low detection rate
+    and/or high CV is more likely a scene-content false positive from the coarse whole-frame median
+    threshold (which, unlike `hot_pixel_masks()`'s small homogeneous patches, mixes in ordinary
+    scene structure) than a genuine fixed defect. At the default `--cropab-scenes` (5): 68 rows
+    `high`, 11 `medium` (detected in a majority but not all scanned instances, still low-CV where
+    measurable), 2 `low` (each detected in just 1 of the scenes checked for its window, with a
+    high CV -- more likely scene content than a genuine defect, though not ruled out).
+  - `median_count_half_window`: median, across every (scene, window, rotation) instance this
+    location was flagged in, of its raw event count over that instance's first-half time window.
+  - `approx_rate_events_per_sec`: `median_count_half_window` divided by an approximate 4.4 s
+    half-window (the training recordings run close to 8.85 s; not computed per-instance, so
+    indicative rather than exact).
+  - `median_interval_cv`: median, across the same instances, of the coefficient of variation of
+    this pixel's inter-event interval (std / mean of consecutive event timestamp differences).
+
 ---
 
 ## Training data preparation (`indoor_50`)
@@ -1246,6 +1315,12 @@ A single hot pixel in an 8x8 patch contributes far more events than the other 63
 combined, so without masking it determines that patch's `c1`. `HOT_PIXEL_FACTOR = 20` in
 `eval_bias_configs.py` lies in a wide gap for most OFF = -10 and -20 configurations; at OFF = -30
 there is no gap, and the exact value changes which pixels are masked.
+
+**This measurement doesn't transfer across sensor sessions.** `indoor_50`'s own training events,
+captured at this same OFF = -10, in fact show 81 hot pixels at or above `HOT_PIXEL_FACTOR` --
+hot pixels are a property of the specific physical chip/session, not just the bias. See **Hot
+pixel check (training split)** under **Dataset quality checks (`indoor_50`)** above, and
+`data/indoor_50/hot_pixels.csv`.
 
 ### The SDK needs its own environment
 
