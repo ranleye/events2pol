@@ -6,49 +6,60 @@ training pipeline applies no such masking. See docs/src_overview.md's "Hot pixel
 split)" section (under "Dataset quality checks (indoor_50)") for the investigation this formalizes.
 
 Needs no Metavision SDK or torch: only h5py/numpy, plus `CROP_WINDOWS`/`ROTATION_VARIANTS`/
-`rotate_events_xy()` from `phase_crop_and_augment.py` and `HOT_PIXEL_FACTOR` from
-`eval_bias_configs.py`, both importable without the SDK (see each module's own SDK-separation
-note).
+`rotate_events_xy()` from `phase_crop_and_augment.py`, importable without the SDK (see that
+module's own SDK-separation note).
 
 Method:
     - Per-pixel ON/OFF event counts over the first `--window-fraction` (default 0.5, i.e. the
       first half) of each file by timestamp -- events are stored in non-decreasing time order, so
       this is a contiguous prefix, read without loading the rest of the file -- compared against
-      `--hot-pixel-factor` (default `eval_bias_configs.HOT_PIXEL_FACTOR`, 20) times the
-      per-polarity median count over the full frame (floored at 1). A flagged pixel's inter-event
-      interval is also summarized (coefficient of variation): a genuinely "stuck" pixel fires
-      near-continuously at close to a fixed rate (low CV), while a pixel merely on a busy scene
-      edge fires in a bursty, content-driven pattern (high CV).
-    - `--hot-pixel-factor` alone is a much weaker filter here than in `hot_pixel_masks()`'s own
-      8x8-patch use: over a full 640x480 frame the per-polarity median is usually 1 (most pixels
-      see 0-1 events in a half-recording), so "ratio > 20" just means "count > 20", which plenty of
-      ordinary scene-content pixels clear too. A second, absolute filter, `--min-count` (default
-      100,000), does the real separating: counts cluster tightly either in the low hundreds (scene
-      content; discarded) or above ~110,000 (every confirmed hot pixel, firing near-continuously
-      at a near-fixed rate) -- a roughly two-order-of-magnitude gap with nothing in between, checked
-      empirically on this dataset's first full run (3,315 vs. 111,869, the closest pair across the
-      gap). Only candidates clearing both filters are kept.
+      an absolute `--min-count` (default 100,000). A flagged pixel's inter-event interval is also
+      summarized (coefficient of variation): a genuinely "stuck" pixel fires near-continuously at
+      close to a fixed rate (low CV), while a pixel merely on a busy scene edge fires in a bursty,
+      content-driven pattern (high CV).
+    - Unlike `eval_bias_configs.py`'s `hot_pixel_masks()`, this script does not use
+      `HOT_PIXEL_FACTOR`. That ratio test is meaningful on `hot_pixel_masks()`'s own 8x8 patches,
+      where the median reflects real local scene content, but degenerates on a full 640x480 frame:
+      the per-polarity median was measured at 1.0 (OFF) or 0 (ON) in literally every one of this
+      dataset's 72 `cropL_rot0`/`cropR_rot0` files (every training scene, not a sample) -- for the
+      ratio test to ever bind tighter than `--min-count`, the median would need to exceed 5,000,
+      about 3-4 orders of magnitude higher than ever observed. `--min-count` alone does all the
+      real separating: counts cluster tightly either in the low hundreds (scene content; discarded)
+      or above ~110,000 (every confirmed hot pixel, firing near-continuously at a near-fixed rate)
+      -- a roughly two-order-of-magnitude gap with nothing in between, checked empirically on this
+      dataset (3,315 vs. 111,869, the closest pair across the gap).
     - `cropL_rot0`/`cropR_rot0` files are scanned for every scene found in `--training-dir`
-      (together they tile the full sensor at native 640x480 resolution, so a hot pixel anywhere
-      in either window's region is caught directly, with no coordinate remapping needed -- their
-      stored (x, y) is already sensor-local up to each window's own `CROP_WINDOWS` offset).
-    - `cropA`/`cropB`'s `rotp90`/`rotn90` files are scanned for `--cropab-scenes` scenes only
-      (slower: 4 files/scene vs. 2, and mostly redundant with cropL/cropR in their region of
-      sensor overlap -- see CROP_WINDOWS). Their stored (x, y) is in the *post-rotation* frame
-      `augment_window()` wrote (640x480, same shape as cropL/cropR's), so it's first mapped back
-      to the *pre-rotation* crop-local frame by inverting `rotate_events_xy()` -- call it with the
-      post-rotation shape as input and the negated `k`, which works because a +/-90 degree
-      rotation is its own group inverse under negation -- then to full-sensor coordinates via
-      that window's own `CROP_WINDOWS` offset. This lets a hot pixel found via cropA/cropB be
-      cross-checked against one found via cropL/cropR, since both now live in the same coordinate
-      frame.
+      (together they tile the full sensor *width* at native 640x480 resolution -- `CROP_WINDOWS`
+      puts both at y in [120, 600), so the sensor's own top/bottom 120 rows, out of its full
+      720-row height, are not covered by either -- so a hot pixel anywhere in that covered strip is
+      caught directly, with no coordinate remapping needed: their stored (x, y) is already
+      sensor-local up to each window's own `CROP_WINDOWS` offset). `rot180` is skipped for the same
+      reason `rotn90` is skipped for cropA/cropB below: it comes from the same source file as
+      `rot0`, just rotated differently, so it would only ever find the same physical sensor pixels.
+    - `cropA`/`cropB` are scanned for `--cropab-scenes` scenes only, one rotation variant each
+      (`rotp90`; mostly redundant with cropL/cropR in their region of sensor overlap -- see
+      CROP_WINDOWS -- and checking `rotn90` too would add nothing: `augment_window()`'s caller
+      reopens the *same* `{window}.hdf5` file -- the same raw events -- for both variants of one
+      window, varying only the rotation applied, so they always find the same physical sensor
+      pixels). Their stored (x, y) is in the *post-rotation* frame `augment_window()` wrote
+      (640x480, same shape as cropL/cropR's), so it's first mapped back to the *pre-rotation*
+      crop-local frame by inverting `rotate_events_xy()`. That function rotates a point by `k`
+      steps of 90 degrees; rotating by +90 then by -90 (or vice versa) undoes itself, so the
+      inverse of a call made with some `k` is the same function called again with `-k` -- but
+      since a 90 degree rotation also swaps which axis is "width" and which is "height", the
+      inverse call must be given the *post*-rotation shape as its own "pre" shape (that's what
+      it's starting from). Concretely: `rotate_events_xy(x_rot, y_rot, width=pre_height,
+      height=pre_width, k=-k)` recovers the original pre-rotation (x, y). From there, adding that
+      window's own `CROP_WINDOWS` offset gives full-sensor coordinates, letting a hot pixel found
+      via cropA/cropB be cross-checked against one found via cropL/cropR in the same frame.
     - Merges all detections by full-sensor (x, y), since the same physical defect can be (and
       was) found via more than one crop window.
 
 Column definitions (`--output`, default `data/indoor_50/hot_pixels.csv`; one row per distinct
 full-sensor hot-pixel location):
     - x_sensor, y_sensor: full 1280x720 sensor coordinates (not crop-local), as mapped above.
-    - polarity: always "OFF" -- no ON-polarity candidate survived the count threshold in practice.
+    - polarity: empirically found to be always "OFF" -- no ON-polarity candidate survived the
+      count threshold in practice.
     - found_via_windows: ';'-joined set of crop windows (cropL/cropR/cropA/cropB) this location
       was detected through, across all scenes and rotation variants scanned.
     - n_scenes_detected: number of distinct scenes in which this sensor location was flagged, via
@@ -83,24 +94,22 @@ from collections import defaultdict
 import h5py
 import numpy as np
 
-from events2pol.eval_bias_configs import HOT_PIXEL_FACTOR
 from events2pol.phase_crop_and_augment import CROP_WINDOWS, ROTATION_VARIANTS, rotate_events_xy
 
 W, H = 640, 480  # every variant's stored event (x, y) range, post-rotation where applicable
 APPROX_HALF_WINDOW_S = 4.4  # for approx_rate_events_per_sec; see its column doc above
+CROPAB_VARIANT = "rotp90"  # the only cropA/cropB rotation variant scan_cropa_cropb() checks -- see
+# this module's docstring for why rotn90 would always find the same physical sensor pixels.
 
 
-def scan_file(path, window_fraction, hot_pixel_factor, min_count):
+def scan_file(path, window_fraction, min_count):
     """
     Per-pixel ON/OFF counts and hot-pixel candidates over the first `window_fraction` of one
-    file's events by timestamp. A candidate must clear both `hot_pixel_factor` (count / the set's
-    own per-polarity median) and the absolute `min_count` -- see this module's docstring for why
-    the ratio alone is too weak a filter on a full frame.
+    file's events by timestamp. A candidate is any pixel whose count exceeds `min_count`.
 
     Returns:
         List of dicts, one per (pixel, polarity) flagged as a candidate: x, y (crop-local,
-        post-rotation where applicable), count, median (the set's own per-polarity median count,
-        floored at 1), ratio (count / median), n_events, interval_cv.
+        post-rotation where applicable), count, n_events, interval_cv.
     """
     with h5py.File(path, "r") as f:
         t_col = f["events"][:, 0]
@@ -116,10 +125,7 @@ def scan_file(path, window_fraction, hot_pixel_factor, min_count):
 
     flat = p * (W * H) + y * W + x
     counts = np.bincount(flat, minlength=2 * W * H).reshape(2, H, W)  # [OFF, ON]
-
-    medians = np.maximum(np.median(counts, axis=(1, 2)), 1.0)
-    ratio = counts / medians[:, None, None]
-    hot = (ratio > hot_pixel_factor) & (counts > min_count)
+    hot = counts > min_count
 
     results = []
     for pol in (0, 1):
@@ -136,7 +142,6 @@ def scan_file(path, window_fraction, hot_pixel_factor, min_count):
                 "polarity": "OFF" if pol == 0 else "ON",
                 "x": int(xx), "y": int(yy),
                 "count": int(counts[pol, yy, xx]),
-                "ratio": float(ratio[pol, yy, xx]),
                 "interval_cv": cv,
             })
     return results
@@ -158,7 +163,7 @@ def to_sensor_coords(window, variant, x, y):
     return int(x_pre) + x0, int(y_pre) + y0
 
 
-def scan_cropl_cropr(training_dir, window_fraction, hot_pixel_factor, min_count):
+def scan_cropl_cropr(training_dir, window_fraction, min_count):
     """Scans every scene's cropL_rot0/cropR_rot0 file. Returns list of (scene, window, sensor_x, sensor_y, row)."""
     detections = []
     files = sorted(
@@ -169,7 +174,7 @@ def scan_cropl_cropr(training_dir, window_fraction, hot_pixel_factor, min_count)
         basename = os.path.basename(path)
         window = "cropL" if "_cropL_" in basename else "cropR"
         scene = basename.split("_crop")[0]
-        for row in scan_file(path, window_fraction, hot_pixel_factor, min_count):
+        for row in scan_file(path, window_fraction, min_count):
             if row["polarity"] != "OFF":
                 continue
             sx, sy = to_sensor_coords(window, "rot0", row["x"], row["y"])
@@ -180,24 +185,24 @@ def scan_cropl_cropr(training_dir, window_fraction, hot_pixel_factor, min_count)
     })
 
 
-def scan_cropa_cropb(training_dir, scenes, window_fraction, hot_pixel_factor, min_count):
-    """Scans cropA/cropB's rotp90/rotn90 files for the given scenes. Returns list like scan_cropl_cropr's."""
+def scan_cropa_cropb(training_dir, scenes, window_fraction, min_count):
+    """Scans cropA/cropB's CROPAB_VARIANT file for the given scenes. Returns list like scan_cropl_cropr's."""
     detections = []
     files = []
     for scene in scenes:
         for window in ("cropA", "cropB"):
-            for variant in ROTATION_VARIANTS[window]:
-                files.extend(glob.glob(os.path.join(training_dir, f"{scene}_{window}_{variant}.hdf5")))
+            files.extend(
+                glob.glob(os.path.join(training_dir, f"{scene}_{window}_{CROPAB_VARIANT}.hdf5"))
+            )
     files = sorted(set(files))
     for i, path in enumerate(files):
         basename = os.path.basename(path)
         window = "cropA" if "_cropA_" in basename else "cropB"
-        variant = "rotp90" if "rotp90" in basename else "rotn90"
         scene = basename.split("_crop")[0]
-        for row in scan_file(path, window_fraction, hot_pixel_factor, min_count):
+        for row in scan_file(path, window_fraction, min_count):
             if row["polarity"] != "OFF":
                 continue
-            sx, sy = to_sensor_coords(window, variant, row["x"], row["y"])
+            sx, sy = to_sensor_coords(window, CROPAB_VARIANT, row["x"], row["y"])
             detections.append((scene, window, sx, sy, row))
         print(f"[cropA/cropB {i + 1}/{len(files)}] {basename}: scanned")
     return detections
@@ -248,13 +253,13 @@ def merge_detections(cl_cr_detections, ab_detections, n_training_scenes, n_cropa
 
 def main(args):
     cl_cr_detections, training_scenes = scan_cropl_cropr(
-        args.training_dir, args.window_fraction, args.hot_pixel_factor, args.min_count
+        args.training_dir, args.window_fraction, args.min_count
     )
     cropab_scenes = training_scenes[:args.cropab_scenes]
     print(f"\nCross-checking cropA/cropB against {len(cropab_scenes)} of {len(training_scenes)} "
           f"training scenes: {cropab_scenes}\n")
     ab_detections = scan_cropa_cropb(
-        args.training_dir, cropab_scenes, args.window_fraction, args.hot_pixel_factor, args.min_count
+        args.training_dir, cropab_scenes, args.window_fraction, args.min_count
     )
 
     rows_out = merge_detections(
@@ -285,8 +290,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cropab-scenes", type=int, default=5,
         help="Number of training scenes (of those found via cropL/cropR) to additionally "
-        "cross-check through cropA/cropB's rotation variants. Set to a larger number (up to the "
-        "full scene count) for more confident detection_rate/confidence values on cropA/cropB-only "
+        "cross-check through cropA/cropB's rotp90 files. Set to a larger number (up to the full "
+        "scene count) for more confident detection_rate/confidence values on cropA/cropB-only "
         "locations, at a proportional runtime cost.",
     )
     parser.add_argument(
@@ -296,18 +301,12 @@ if __name__ == "__main__":
         "reading less data.",
     )
     parser.add_argument(
-        "--hot-pixel-factor", type=float, default=HOT_PIXEL_FACTOR,
-        help="Per-polarity count-to-median ratio above which a pixel is flagged. Defaults to "
-        "eval_bias_configs.py's own HOT_PIXEL_FACTOR, for consistency with the bias-sweep "
-        "pipeline's masking threshold. On its own this is a weak filter on a full frame (see "
-        "module docstring) -- --min-count below does the real separating.",
-    )
-    parser.add_argument(
         "--min-count", type=int, default=100_000,
-        help="Absolute event count (within --window-fraction of one recording) a pixel's count "
-        "must also exceed to be flagged, on top of --hot-pixel-factor. 100,000 sits in the gap "
-        "found empirically on this dataset between scene-content outliers (at most a few hundred) "
-        "and confirmed hot pixels (above ~110,000).",
+        help="Absolute event count (within --window-fraction of one recording) above which a "
+        "pixel is flagged. 100,000 sits in the gap found empirically on this dataset between "
+        "scene-content outliers (at most a few hundred) and confirmed hot pixels (above "
+        "~110,000). See module docstring for why a ratio-to-median test (as "
+        "eval_bias_configs.py's hot_pixel_masks() uses) was dropped in favor of this alone.",
     )
     parser.add_argument(
         "--output", default="data/indoor_50/hot_pixels.csv",

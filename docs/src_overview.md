@@ -431,24 +431,35 @@ under **EVK4 Notes** below, since that section's "none in the patches at OFF = -
 on the `scene_b3` sweep, a different recording session, while `indoor_50` was recorded at the same
 OFF = -10 (confirmed per-scene via `other_data.csv`'s `bias_diff_off`). Needs no Metavision SDK or
 torch -- only h5py/numpy, plus `CROP_WINDOWS`/`ROTATION_VARIANTS`/`rotate_events_xy()` from
-`phase_crop_and_augment.py` and `HOT_PIXEL_FACTOR` from `eval_bias_configs.py`, both importable
-without the SDK.
+`phase_crop_and_augment.py`, importable without the SDK.
 
 - **Method:** per-pixel ON/OFF event counts over the first `--window-fraction` (default 0.5) of
   each file by timestamp (events are stored in non-decreasing time order, so this is a contiguous
-  prefix, read without loading the rest of the file), compared against `--hot-pixel-factor`
-  (default `eval_bias_configs.HOT_PIXEL_FACTOR`, 20) times the per-polarity median count over the
-  full 640x480 frame (floored at 1) -- the same test `hot_pixel_masks()` applies per-patch, just
-  applied to a whole frame instead of an 8x8 patch. Scans every training scene's
-  `cropL_rot0`/`cropR_rot0` files directly (together they tile the full sensor at native
-  resolution, with no coordinate remapping needed), then cross-checks `--cropab-scenes` (default
-  5) scenes' `cropA`/`cropB` `rotp90`/`rotn90` files, whose stored (post-rotation) coordinates are
-  mapped back to pre-rotation local coordinates by inverting `rotate_events_xy()` (call it with the
-  post-rotation shape and the negated `k` -- a +/-90 degree rotation is its own group inverse under
-  negation) and from there to full-sensor coordinates via each window's own `CROP_WINDOWS` offset,
-  so a hot pixel found via cropA/cropB lands in the same coordinate frame as one found via
-  cropL/cropR and the two can be cross-checked in their region of sensor overlap. Detections are
-  then merged by full-sensor `(x, y)`.
+  prefix, read without loading the rest of the file), compared against an absolute `--min-count`
+  (default 100,000). An earlier version instead mirrored `eval_bias_configs.py`'s
+  `hot_pixel_masks()` -- flag a pixel when its count exceeds `HOT_PIXEL_FACTOR` (20) times the
+  per-polarity median, floored at 1 -- but that ratio test degenerates on a full 640x480 frame: the
+  median was measured at 1.0 (OFF) or 0 (ON) in every one of this dataset's 72
+  `cropL_rot0`/`cropR_rot0` files (every training scene, not a sample), so it would need to exceed
+  5,000 -- 3-4 orders of magnitude higher than ever observed -- to bind tighter than `--min-count`.
+  It was dropped; `--min-count` alone does the real separating, since counts cluster tightly either
+  in the low hundreds (scene content) or above ~110,000 (confirmed hot pixels), a two-order-of-
+  magnitude gap with nothing in between. Scans every training scene's `cropL_rot0`/`cropR_rot0`
+  files directly (together they tile the full sensor *width* at native resolution, though not its
+  full height -- `CROP_WINDOWS` puts both at y in [120, 600) of the sensor's 720 rows -- with no
+  coordinate remapping needed), then cross-checks `--cropab-scenes` (default 5) scenes' `cropA`/
+  `cropB` `rotp90` files only -- checking `rotn90` too would add nothing, since `augment_window()`'s
+  caller derives both rotation variants of one window from the same source file and the same raw
+  events, so they always find the same physical sensor pixels (the same reasoning is why
+  `cropL`/`cropR`'s `rot180` is skipped too). `rotp90`'s stored (post-rotation) coordinates are
+  mapped back to pre-rotation local coordinates by inverting `rotate_events_xy()`: that function
+  rotates a point by `k` steps of 90 degrees, and a +90/-90 rotation undoes itself, so the inverse
+  of a call made with some `k` is the same function called again with `-k` -- but since a 90 degree
+  rotation also swaps which axis is width and which is height, the inverse call must be given the
+  *post*-rotation shape as its own "pre" shape. From there, each window's own `CROP_WINDOWS` offset
+  gives full-sensor coordinates, so a hot pixel found via cropA/cropB lands in the same coordinate
+  frame as one found via cropL/cropR and the two can be cross-checked in their region of sensor
+  overlap. Detections are then merged by full-sensor `(x, y)`.
 - **Finding (`--cropab-scenes 5`, the default):** 81 distinct full-sensor pixel locations,
   persisting at the same coordinates across nearly every scene scanned -- not scene content, since
   cropA/cropL and cropB/cropR each independently found the same sensor-space pixels in their
@@ -1317,10 +1328,9 @@ combined, so without masking it determines that patch's `c1`. `HOT_PIXEL_FACTOR 
 there is no gap, and the exact value changes which pixels are masked.
 
 **This measurement doesn't transfer across sensor sessions.** `indoor_50`'s own training events,
-captured at this same OFF = -10, in fact show 81 hot pixels at or above `HOT_PIXEL_FACTOR` --
-hot pixels are a property of the specific physical chip/session, not just the bias. See **Hot
-pixel check (training split)** under **Dataset quality checks (`indoor_50`)** above, and
-`data/indoor_50/hot_pixels.csv`.
+captured at this same OFF = -10, in fact show 81 hot pixels -- hot pixels are a property of the
+specific physical chip/session, not just the bias. See `events2pol/check_hot_pixels.py` under
+**Dataset quality checks (`indoor_50`)** above, and `data/indoor_50/hot_pixels.csv`.
 
 ### The SDK needs its own environment
 
