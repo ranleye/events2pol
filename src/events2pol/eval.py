@@ -2,18 +2,26 @@
 Evaluates checkpoint against test set
 
 (1) Reports evaluation metrics:
-    - DoLP: RMSE, SSIM, PSNR, MAE (all pixels)
-    - AoP: mean and median circular error in degrees, over all pixels (raw) and over pixels
-      with GT DoLP > dolp_threshold (masked)
+    - DoLP: MAE, PSNR, SSIM (all pixels)
+    - AoP: mean and median circular error in degrees, over all pixels (raw) and masked by GT
+      DoLP using the checkpoint's own tau_lo/tau_hi (the same values train.py's compute_loss()
+      was trained with) -- mean uses the full linear-ramp weight (0 below tau_lo, 1 at/above
+      tau_hi), median uses a binary GT DoLP > tau_lo selection (a true weighted median has no
+      clean equivalent of the training loss's weighted-mean normalization)
 
 (2) Visualizes predicted values vs. ground truth
-    - Hard DoLP threshold mask applied to AoP (GT DoLP for GT AoP and the difference image,
-      predicted DoLP for predicted AoP)
+    - DoLP > tau_lo mask applied to AoP (GT DoLP for GT AoP and the difference image, predicted
+      DoLP for predicted AoP)
     - Difference images for both DoLP and AoP
 
 Notes:
-  - AoP is recovered via 0.5 * atan2(sin, cos) for both GT and prediction,
-    landing in [-π/2, π/2]; angular error is then mod-π symmetric.
+  - AoP is recovered via 0.5 * atan2(sin, cos) for both GT and prediction (for visualization only;
+    landing in [-π/2, π/2]), but the circular-error metrics are computed directly from the
+    (sin, cos) vector pairs via utils/eval_utils.circular_error_from_vectors(), matching
+    train.py's compute_loss() exactly rather than re-deriving an equivalent formula.
+  - voxel_rms/tau_lo/tau_hi are read from the checkpoint itself (not CLI args), so evaluation
+    always uses exactly the values its checkpoint was trained with -- a checkpoint predating
+    this change (missing these keys) cannot be evaluated here.
 
 Usage:
     python eval.py \
@@ -35,52 +43,66 @@ from skimage.metrics import structural_similarity as ssim
 from tqdm import tqdm
 
 from events2pol.train import EventsToPolDataset
-from events2pol.events2pol_unet.model.model import UNet_v1 as model_arch
-from events2pol.utils.eval_utils import shift_aop_range, rmse, psnr, mae, mce, median_ce
+from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
+from events2pol.utils.eval_utils import shift_aop_range, psnr, mae, aop_weight, circular_error_from_vectors
 
-# Configure this if necessary
-CHECKPOINT_NAME = 'UNet_v1_epoch_55'
+_REQUIRED_CHECKPOINT_KEYS = ('voxel_rms', 'tau_lo', 'tau_hi')
 
 def load_model(args, device):
     model = model_arch(num_bins=args.num_bins)
     checkpoint = torch.load(args.checkpoint_path, map_location='cpu', weights_only=True)
+    missing = [k for k in _REQUIRED_CHECKPOINT_KEYS if k not in checkpoint]
+    if missing:
+        raise KeyError(
+            f"Checkpoint is missing {missing} -- it predates the voxel-RMS-normalization/new-loss "
+            "change and can't be evaluated with this version of eval.py."
+        )
     model.load_state_dict(checkpoint['state_dict'])
     print(f"Loaded checkpoint from epoch {checkpoint['epoch']} "
           f"(avg loss: {checkpoint['avg_loss']:.4f})")
-    return model.to(device).eval()
+    return model.to(device).eval(), checkpoint
 
-def evaluate_scene(model, scene, scene_name, device, out_path, dolp_threshold, mask):
+def evaluate_scene(model, scene, scene_name, device, out_path, checkpoint_name, tau_lo, tau_hi, mask):
     voxel = scene['voxel'].unsqueeze(0).to(device)
 
     with torch.no_grad():
         pred = model(voxel)
 
     pred = pred[0]      # (1, 3, H, W) --> (3, H, W)
-    pred_dolp = pred[0].clamp(0,1).cpu().numpy().astype(np.float32)
+    pred_dolp = torch.sigmoid(pred[0]).cpu().numpy().astype(np.float32)
+    pred_sin, pred_cos = pred[1].cpu().numpy(), pred[2].cpu().numpy()
+    # For visualization only -- scale-invariant, so normalizing first wouldn't change this angle.
     pred_aop = 0.5 * torch.atan2(pred[1], pred[2]).cpu().numpy().astype(np.float32)
 
     gt = scene['gt']
     gt_dolp = gt[0].numpy()
-    gt_aop  = 0.5 * torch.atan2(gt[1], gt[2]).numpy() 
+    gt_sin, gt_cos = gt[1].numpy(), gt[2].numpy()
+    gt_aop = 0.5 * torch.atan2(gt[1], gt[2]).numpy()
 
     # DoLP metrics
     psnr_dolp = psnr(pred_dolp, gt_dolp)
-    rmse_dolp = rmse(pred_dolp, gt_dolp) 
     ssim_dolp = ssim(pred_dolp, gt_dolp, data_range=1.0)
     mae_dolp = mae(pred_dolp, gt_dolp)
 
-    # AoP metrics, in degrees
-    # 2 variants: all pixels (raw), and pixels where GT DoLP > dolp_threshold (masked)
+    # AoP metrics, in degrees. 2 variants: all pixels (raw), and GT-DoLP-masked -- using exactly
+    # the same vector-based circular-error formula and tau_lo/tau_hi ramp as train.py's loss.
 
     # The pred. AoP image is visualized with a mask from the pred. DoLP, to reflect real-life
     # usage of the network.
 
-    gt_mask = gt_dolp > dolp_threshold
-    pred_mask = pred_dolp > dolp_threshold
-    mce_aop_raw = np.degrees(mce(pred_aop, gt_aop))
-    mce_aop_masked = np.degrees(mce(pred_aop, gt_aop, gt_mask))
-    median_ce_aop_raw = np.degrees(median_ce(pred_aop, gt_aop))
-    median_ce_aop_masked = np.degrees(median_ce(pred_aop, gt_aop, gt_mask))
+    gt_mask = gt_dolp > tau_lo
+    pred_mask = pred_dolp > tau_lo
+
+    circular_error = circular_error_from_vectors(pred_sin, pred_cos, gt_sin, gt_cos)
+    weight = aop_weight(gt_dolp, tau_lo, tau_hi)
+
+    mce_aop_raw = np.degrees(circular_error.mean())
+    mce_aop_masked = np.degrees((weight * circular_error).sum() / (weight.sum() + 1e-8))
+    median_ce_aop_raw = np.degrees(np.median(circular_error))
+    median_mask = weight > 0
+    median_ce_aop_masked = np.degrees(
+        np.median(circular_error[median_mask]) if median_mask.any() else np.nan
+    )
 
     # -- Visualization --
     fig, axes = plt.subplots(2, 3, figsize=(12, 8))
@@ -139,12 +161,11 @@ def evaluate_scene(model, scene, scene_name, device, out_path, dolp_threshold, m
 
     # TODO: Fix so that file is saved under scene name
     plt.tight_layout()
-    plt.savefig(os.path.join(out_path, f'{CHECKPOINT_NAME}_{scene_name}.png'), dpi=100)
+    plt.savefig(os.path.join(out_path, f'{checkpoint_name}_{scene_name}.png'), dpi=100)
     plt.close(fig)
-    print(f"Saved: {os.path.join(out_path, f'{CHECKPOINT_NAME}_{scene_name}.png')}")
+    print(f"Saved: {os.path.join(out_path, f'{checkpoint_name}_{scene_name}.png')}")
 
     return {
-        'rmse_dolp':            rmse_dolp,
         'ssim_dolp':            ssim_dolp,
         'psnr_dolp':            psnr_dolp,
         'mae_dolp':             mae_dolp,
@@ -161,12 +182,18 @@ def main(args):
         device = torch.device(f'cuda:{args.device}' if torch.cuda.is_available() else 'cpu')
     print(f'Using device: {device}')
 
-    model = load_model(args, device)
+    model, checkpoint = load_model(args, device)
+    voxel_rms, tau_lo, tau_hi = checkpoint['voxel_rms'], checkpoint['tau_lo'], checkpoint['tau_hi']
+    print(f'Using checkpoint-recorded voxel_rms={voxel_rms:.6g}  tau_lo={tau_lo}  tau_hi={tau_hi}')
+    # Derived from the actual loaded checkpoint, not a hardcoded constant -- evaluating two
+    # different checkpoints into the same --output_dir must not silently overwrite each other's
+    # saved images under the same filename prefix.
+    checkpoint_name = os.path.splitext(os.path.basename(args.checkpoint_path))[0]
     sensor_size = (480, 640)
 
     test_dataset = EventsToPolDataset(
         args.data_dir, args.gt_dir, 'test',
-        args.num_bins, sensor_size=sensor_size
+        args.num_bins, sensor_size=sensor_size, voxel_rms=voxel_rms
     )
     print(f'Test scenes: {len(test_dataset)}')
 
@@ -181,12 +208,12 @@ def main(args):
         scene = test_dataset[idx]
         out_path = os.path.join(args.output_dir, 'eval_images')
         eval_metrics = evaluate_scene(model, scene, scene_name, device, out_path,
-                                      args.dolp_threshold, args.mask)
+                                      checkpoint_name, tau_lo, tau_hi, args.mask)
         eval_metrics['scene'] = scene_name
-        results.append(eval_metrics)        
+        results.append(eval_metrics)
 
     csv_path = os.path.join(args.output_dir, 'eval_results.csv')
-    metric_keys = ['rmse_dolp', 'ssim_dolp', 'psnr_dolp', 'mae_dolp',
+    metric_keys = ['ssim_dolp', 'psnr_dolp', 'mae_dolp',
                    'mce_aop_raw', 'mce_aop_masked', 'median_ce_aop_raw', 'median_ce_aop_masked']
     fieldnames = ['scene'] + metric_keys
     
@@ -208,9 +235,8 @@ if __name__ == '__main__':
     parser.add_argument('--num_bins', type=int, default=180,
                         help='Phase bins per voxel — must match training')
     parser.add_argument('--mask', default=True, action=argparse.BooleanOptionalAction,
-                        help='Apply DoLP threshold mask to visualized AoP (--no-mask to disable)')
-    parser.add_argument('--dolp_threshold', type=float, default=0.05,
-                        help='AoP pixels count as masked-in where DoLP > this value')
+                        help='Apply DoLP threshold mask to visualized AoP (--no-mask to disable). '
+                             'The threshold itself is the checkpoint\'s own tau_lo, not a CLI arg.')
     parser.add_argument('--device', default='0',
                         help='GPU index (e.g. 0), or "cpu"')
     args = parser.parse_args()

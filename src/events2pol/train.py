@@ -1,38 +1,18 @@
 import argparse
 import glob
+import json
 import os
 
 import h5py
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-import matplotlib.pyplot as plt
 from tqdm import tqdm
 from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 
 from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
 from events2pol.utils.phase_voxel import build_phase_voxel
-
-def plot_grad_flow(named_parameters, count, epoch):
-    ave_grads = []
-    layers = []
-    for n, p in named_parameters:
-        if(p.requires_grad) and ("bias" not in n):
-            layers.append(n)
-            ave_grads.append(p.grad.abs().mean().cpu())
-    plt.plot(ave_grads, alpha=0.3, color="b")
-    plt.hlines(0, 0, len(ave_grads), linewidth=1, color="k" )
-    plt.xticks(range(0,len(ave_grads), 1), layers, rotation="vertical")
-    plt.xlim(left=0, right=len(ave_grads))
-    plt.xlabel("Layers")
-    plt.ylabel("average gradient")
-    plt.title("Gradient flow")
-    plt.grid(True)
-    if count == 200:
-        plt.savefig(f'UNet_v2_grad_flow_{epoch}.png', bbox_inches='tight')
-        plt.clf()
 
 # ---------------------------------------------------------------------------
 # Dataset
@@ -63,7 +43,7 @@ class EventsToPolDataset(Dataset):
     the same physical scene -- so file discovery does not need any scene-grouping regex.
     """
 
-    def __init__(self, data_dir, gt_dir, subset, num_bins, sensor_size):
+    def __init__(self, data_dir, gt_dir, subset, num_bins, sensor_size, voxel_rms=None):
         """
         Args:
             data_dir:    Root data directory (contains 'training/' and 'test/' subdirs)
@@ -71,9 +51,15 @@ class EventsToPolDataset(Dataset):
             subset:      'training' or 'test'
             num_bins:    Number of phase bins in the voxel grid
             sensor_size: (H, W) tuple
+            voxel_rms:   If given, every returned voxel is divided by this constant (the RMS over
+                         all training-split voxel elements, computed once by
+                         compute_voxel_rms.py -- the same constant must be used for every subset,
+                         including this one, so no information from held-out data leaks into it).
+                         Left at None, voxels are returned unnormalized.
         """
         self.num_bins = num_bins
         self.sensor_size = sensor_size  # (H, W)
+        self.voxel_rms = voxel_rms
 
         events_root = os.path.join(data_dir, subset)
         gt_root = os.path.join(gt_dir, subset)
@@ -111,6 +97,8 @@ class EventsToPolDataset(Dataset):
         voxel = build_phase_voxel(
             x, y, phase, p, start_angle, self.num_bins, sensor_size=(H, W)
         )
+        if self.voxel_rms is not None:
+            voxel = voxel / self.voxel_rms
 
         # Load GT: (2, H, W) [DoLP, AoP_radians]
         label = np.load(gt_path)
@@ -127,26 +115,56 @@ class EventsToPolDataset(Dataset):
 # Loss
 # ---------------------------------------------------------------------------
 
-def compute_loss(pred, target, debug=False):
+def compute_loss(pred, target, aop_loss_weight, tau_lo, tau_hi, debug=False):
     """
-    pred, target: (B, 3, H, W) — channels [DoLP, sin(2·AoP), cos(2·AoP)]
-    Returns scalar MSE loss summed across channels.
-    """
-    beta = 0.6
-    loss_dolp = F.mse_loss(pred[:,0], target[:,0])
+    pred, target: (B, 3, H, W) — channels [DoLP(-logit), sin(2·AoP), cos(2·AoP)]. pred is the raw
+    model output (no activation applied to any channel by the model itself).
 
-    masked_mse = nn.MSELoss(reduction='none')                  # want to apply mask before summation
-    sigmoid_mask = torch.sigmoid(200 * target[:,0] - 5)        # decays from 1 to 0 when GT DoLP within [0, 0.05]
-    raw_loss = masked_mse(pred[:,1], target[:,1]) + masked_mse(pred[:,2], target[:,2])
-    loss_aop = (raw_loss * sigmoid_mask).sum() / (sigmoid_mask.sum() + 1e-8)       # small constant added for numerical stability
+    DoLP: sigmoid(pred[:,0]) against target[:,0], plain mean L1 over every pixel, unconditionally.
+
+    AoP: the raw predicted (sin, cos) pair is normalized to unit length (target's is already
+    unit-length by construction: sin²+cos²=1 exactly), then the signed angle between the two unit
+    vectors is recovered via atan2(cross, dot) -- with v̂=(sin α, cos α) and v=(sin β, cos β),
+    cross = sin(α−β) and dot = cos(α−β), so atan2(cross, dot) = α−β already wrapped into (−π, π],
+    with no separate mod-π logic needed. Halving gives the AoP difference; .abs() gives the
+    minimal circular error. Weighted by a linear ramp in GT DoLP (0 below tau_lo, 1 at/above
+    tau_hi), normalized batch-wide (sum of weighted errors / sum of weights) so crops with no
+    pixel above the ramp don't contribute a spurious term.
+
+    Combined: loss_dolp + aop_loss_weight * loss_aop.
+    """
+    eps = 1e-8
+
+    pred_dolp = torch.sigmoid(pred[:, 0])
+    loss_dolp = F.l1_loss(pred_dolp, target[:, 0])
+
+    v_sin, v_cos = pred[:, 1], pred[:, 2]
+    # eps goes *inside* the sqrt, not clamped after it: clamping the sqrt's output doesn't protect
+    # its backward pass -- d(sqrt(x))/dx = 1/(2*sqrt(x)) is NaN at x=0 regardless of what happens
+    # to sqrt(x) afterward, and clamp_min's own zero gradient there multiplies 0 * NaN = NaN, which
+    # poisons the whole batch. Adding eps before the sqrt keeps the input strictly positive instead.
+    norm = torch.sqrt(v_sin ** 2 + v_cos ** 2 + eps)
+    v_sin_hat, v_cos_hat = v_sin / norm, v_cos / norm
+
+    sin_gt, cos_gt = target[:, 1], target[:, 2]
+    cross = v_sin_hat * cos_gt - v_cos_hat * sin_gt
+    dot = v_sin_hat * sin_gt + v_cos_hat * cos_gt
+    circular_error = (0.5 * torch.atan2(cross, dot)).abs()
+
+    weight = ((target[:, 0] - tau_lo) / (tau_hi - tau_lo)).clamp(0, 1)
+    loss_aop = (weight * circular_error).sum() / (weight.sum() + eps)
+
+    loss = loss_dolp + aop_loss_weight * loss_aop
 
     if debug:
-        print(f"  loss_dolp={loss_dolp.item():.5f}  loss_aop={loss_aop.item():.5f}")
-        print(f"  mask_frac={sigmoid_mask.mean().item():.4f}")
-        print(f"  pred  ch0(dolp): min={pred[:,0].min():.3f}  max={pred[:,0].max():.3f}  mean={pred[:,0].mean():.3f}")
-        print(f"  target ch0(dolp): min={target[:,0].min():.3f}  max={target[:,0].max():.3f}  mean={target[:,0].mean():.3f}")
+        print(f"  loss_dolp={loss_dolp.item():.5f}  loss_aop={loss_aop.item():.5f}  loss={loss.item():.5f}")
+        print(f"  weight: mean={weight.mean().item():.4f}  frac_nonzero={(weight > 0).float().mean().item():.4f}")
+        print(f"  pred_dolp(sigmoid): min={pred_dolp.min():.3f}  max={pred_dolp.max():.3f}  mean={pred_dolp.mean():.3f}")
+        print(f"  target_dolp: min={target[:,0].min():.3f}  max={target[:,0].max():.3f}  mean={target[:,0].mean():.3f}")
+        print(f"  pred AoP-vector norm (pre-normalize): mean={norm.mean().item():.5f}  min={norm.min().item():.5f}")
+        print(f"  circular_error(rad): mean={circular_error.mean().item():.5f}")
 
-    return beta * loss_dolp + (1 - beta) * loss_aop
+    return loss
 
 # ---------------------------------------------------------------------------
 # Main
@@ -157,6 +175,15 @@ def main(args):
     print(f'Using device: {device}')
 
     os.makedirs(args.output_dir, exist_ok=True)
+
+    if not os.path.exists(args.voxel_rms_path):
+        raise FileNotFoundError(
+            f"--voxel_rms_path {args.voxel_rms_path} does not exist. Run compute_voxel_rms.py "
+            "once to produce it before training."
+        )
+    with open(args.voxel_rms_path) as f:
+        voxel_rms = json.load(f)['rms']
+    print(f'Voxel RMS (from {args.voxel_rms_path}): {voxel_rms:.6g}')
 
     # Instantiate model and optimizer
     model = model_arch(num_bins=args.num_bins).to(device)
@@ -174,19 +201,35 @@ def main(args):
         start_epoch = checkpoint['epoch'] + 1
         print(f'Resuming from {args.resume}, epoch {start_epoch}')
 
+        # The checkpoint's optimizer state and weights were trained under its own recorded
+        # voxel_rms/tau_lo/tau_hi/aop_loss_weight -- silently resuming under different values
+        # would continue optimizing a different effective loss with no indication why metrics
+        # suddenly shifted. Warn (don't error: a deliberate change, e.g. annealing tau, is valid).
+        resumed_hparams = {
+            'voxel_rms': voxel_rms, 'tau_lo': args.tau_lo, 'tau_hi': args.tau_hi,
+            'aop_loss_weight': args.aop_loss_weight,
+        }
+        for key, current_value in resumed_hparams.items():
+            checkpoint_value = checkpoint.get(key)
+            if checkpoint_value is not None and checkpoint_value != current_value:
+                print(f'WARNING: resuming with {key}={current_value!r}, but {args.resume} was '
+                      f'last trained with {key}={checkpoint_value!r}.')
+
     sensor_size = (480, 640)  # H, W for 640×480 patches
     train_dataset = EventsToPolDataset(
         args.data_dir, args.gt_dir, 'training',
-        args.num_bins, sensor_size
+        args.num_bins, sensor_size, voxel_rms=voxel_rms
     )
 
     val_dataset = EventsToPolDataset(
         args.data_dir, args.gt_dir, 'validation',
-        args.num_bins, sensor_size
+        args.num_bins, sensor_size, voxel_rms=voxel_rms
     )
 
-    train_loader = DataLoader(dataset=train_dataset, batch_size=2, num_workers=4, shuffle=True)
-    val_loader = DataLoader(dataset=val_dataset, batch_size=2, num_workers=4, shuffle=False)
+    train_loader = DataLoader(dataset=train_dataset, batch_size=args.batch_size,
+                               num_workers=args.num_workers, shuffle=True)
+    val_loader = DataLoader(dataset=val_dataset, batch_size=args.batch_size,
+                             num_workers=args.num_workers, shuffle=False)
 
     print(f'Training scenes: {len(train_dataset)}  |  Val scenes: {len(val_dataset)}')
 
@@ -205,12 +248,13 @@ def main(args):
 
             pred = model(voxel.to(device))  # (B, 3, H, W)
 
-            loss = compute_loss(pred, gt)
+            loss = compute_loss(
+                pred, gt, args.aop_loss_weight, args.tau_lo, args.tau_hi,
+                debug=(args.debug_loss and count == 0),
+            )
             loss.backward()
 
             count += 1
-            plot_grad_flow(model.named_parameters(), count, epoch)
-            
             optimizer.step()
 
             epoch_loss += loss.item()
@@ -223,13 +267,16 @@ def main(args):
         val_loss_total = 0.0
 
         with torch.no_grad():
-            for batch in val_loader:
+            for val_count, batch in enumerate(val_loader):
                 voxel = batch['voxel']
                 gt = batch['gt'].to(device)
 
                 pred = model(voxel.to(device))
 
-                val_loss_total += compute_loss(pred, gt).item()
+                val_loss_total += compute_loss(
+                    pred, gt, args.aop_loss_weight, args.tau_lo, args.tau_hi,
+                    debug=(args.debug_loss and val_count == 0),
+                ).item()
 
         avg_val_loss = val_loss_total / len(val_loader)
 
@@ -244,6 +291,11 @@ def main(args):
                 'optimizer': optimizer.state_dict(),
                 'avg_loss': avg_loss,
                 'avg_val_loss': avg_val_loss,
+                'voxel_rms_path': args.voxel_rms_path,
+                'voxel_rms': voxel_rms,
+                'aop_loss_weight': args.aop_loss_weight,
+                'tau_lo': args.tau_lo,
+                'tau_hi': args.tau_hi,
             }, ckpt_path)
             print(f'Saved: {ckpt_path}')
 
@@ -259,6 +311,11 @@ if __name__ == '__main__':
     parser.add_argument('--output_dir', default='checkpoints/',
                         help='Directory to save finetuned checkpoints')
     parser.add_argument('--num_epochs', type=int, default=20)
+    parser.add_argument('--batch_size', type=int, default=2,
+                        help='Training and validation batch size.')
+    parser.add_argument('--num_workers', type=int, default=4,
+                        help='DataLoader worker processes (training and validation). Tune for '
+                             'the machine this runs on.')
     parser.add_argument('--num_bins', type=int, default=180,
                         help='Number of phase bins per voxel (must match pretrained model; 180 '
                              'bins = 1 per degree of the 180 deg polarizer sweep)')
@@ -268,6 +325,21 @@ if __name__ == '__main__':
                         help='L2 weight decay. Increase (e.g. 1e-4) when unfreezing many layers.')
     parser.add_argument('--resume', default=None,
                         help='Checkpoint path to resume from')
+    parser.add_argument('--voxel_rms_path', required=True,
+                        help='Path to the JSON written by compute_voxel_rms.py. Required -- every '
+                             'voxel (training and validation) is divided by its "rms" value '
+                             'before being fed to the model.')
+    parser.add_argument('--aop_loss_weight', type=float, default=1.0,
+                        help='lambda_A: weight of the AoP loss term relative to DoLP. Tune on '
+                             'validation.')
+    parser.add_argument('--tau_lo', type=float, default=0.03,
+                        help='GT DoLP below which the AoP loss weight is 0.')
+    parser.add_argument('--tau_hi', type=float, default=0.07,
+                        help='GT DoLP at/above which the AoP loss weight is 1 (linear ramp from '
+                             'tau_lo).')
+    parser.add_argument('--debug_loss', action='store_true',
+                        help='Print compute_loss() component breakdowns for the first batch of '
+                             'every epoch (train and validation).')
     args = parser.parse_args()
     main(args)
 
