@@ -595,13 +595,16 @@ variant, `cropA`/`cropB` each produce a `rotp90` (`k=1`, CCW) and `rotn90` (`k=-
 
 ### `events2pol/utils/phase_voxel.py` — Complete
 `build_phase_voxel(x, y, phase_deg, p, start_angle, num_bins, sensor_size)`: turns phase-tagged
-events into a `(num_bins, H, W)` voxel grid, mirroring `events_to_voxel_torch`'s structure (one bin
-per loop iteration, scattered via `events_to_image_torch`, stacked at the end) but with a
-**circular** temporal-bilinear kernel instead of one clamped to `[0, num_bins-1]`: `phase_norm =
-(phase_deg - start_angle) / 180 * num_bins`, and each bin's weight comes from the circular
-distance `d = phase_norm - bi`, wrapped via `d -= num_bins * round(d / num_bins)` into
-`[-num_bins/2, num_bins/2)`, so events near both ends of the 180 deg period contribute to bin 0 and
-bin `num_bins - 1` together. This wraparound is exactly what makes `phase_crop_and_augment.py`'s
+events into a `(num_bins, H, W)` voxel grid with a **circular** temporal-bilinear kernel, instead
+of one clamped to `[0, num_bins-1]` as in `events_to_voxel_torch`. With `phase_norm =
+(phase_deg - start_angle) / 180 * num_bins`, `b0 = floor(phase_norm)` and `f = phase_norm - b0`,
+each event adds `p * (1 - f)` to bin `b0 mod num_bins` and `p * f` to bin `(b0 + 1) mod num_bins`,
+so events near both ends of the 180 deg period contribute to bin 0 and bin `num_bins - 1`
+together. Both contributions are scattered in one pass (two `index_add_` calls into a flat
+`num_bins * H * W` array), so the cost scales with the number of events only, not with `num_bins`
+times the number of events (about 1 s instead of about 50 s for a 32.5 M-event file, CPU, one
+thread). For `num_bins >= 2` this matches a per-bin triangular kernel with circular distance to
+float32 precision. This wraparound is exactly what makes `phase_crop_and_augment.py`'s
 `augment` subcommand's "add a constant to `phase_deg`" trick equivalent to building the un-shifted voxel and rolling it
 along its bin axis (verified numerically to float32 precision) -- the physical basis for the
 rotation augmentation's AoP-shift simulation. `num_bins=180` is recommended (one bin per degree,
@@ -738,8 +741,7 @@ Vendored third-party contrast-maximization code (Stoffregen et al.).
 
 - `utils/event_utils.py`: event-array helpers. `events_to_voxel_torch()` is a time-based
   voxelizer; `EventsToPolDataset` (`train.py`) voxelizes by phase instead, via
-  `utils/phase_voxel.build_phase_voxel()` (which reuses this module's `events_to_image_torch()` as
-  its own per-bin scatter primitive). `events_to_voxel_torch()` itself has had no live caller
+  `utils/phase_voxel.build_phase_voxel()`, which does not use this module. `events_to_voxel_torch()` itself has had no live caller
   since `infer_and_visualize.py` (its last consumer) was removed; kept as-is since removing
   vendored third-party code is out of scope. The rest of this module (voxel variants, timestamp
   images, flow warping, HDF5 readers, hot-pixel masking) is unused by this project.
