@@ -694,6 +694,8 @@ Trains `UNet_v2`.
   `eval.py` run on whichever checkpoint is chosen from the validation-loss curve (checkpoint
   selection itself is manual -- every epoch's checkpoint records its own `avg_val_loss`, and
   nothing here auto-picks a "best" one).
+- `--save_every N` (default 1) saves a checkpoint every N epochs. The final epoch is always saved,
+  whether or not `--num_epochs` is a multiple of N.
 - `plot_grad_flow()` writes per-layer average-gradient plots during training.
 
 ### `events2pol/eval.py` — Complete

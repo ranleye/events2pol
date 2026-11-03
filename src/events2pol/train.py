@@ -283,7 +283,7 @@ def main(args):
         print(f'Epoch {epoch}: train_loss={avg_loss:.5f}  val_loss={avg_val_loss:.5f}')
 
         # Save checkpoint
-        if epoch % 1 == 0:
+        if epoch % args.save_every == 0 or epoch == args.num_epochs:
             ckpt_path = os.path.join(args.output_dir, f'e2p_unet_epoch{epoch:03d}.pth')
             torch.save({
                 'epoch': epoch,
@@ -311,6 +311,8 @@ if __name__ == '__main__':
     parser.add_argument('--output_dir', default='checkpoints/',
                         help='Directory to save finetuned checkpoints')
     parser.add_argument('--num_epochs', type=int, default=20)
+    parser.add_argument('--save_every', type=int, default=1,
+                        help='Save a checkpoint every N epochs. The final epoch is always saved.')
     parser.add_argument('--batch_size', type=int, default=2,
                         help='Training and validation batch size.')
     parser.add_argument('--num_workers', type=int, default=4,
