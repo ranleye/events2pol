@@ -699,10 +699,17 @@ Trains `UNet_v2`.
   nothing here auto-picks a "best" one).
 - `--save_every N` (default 1) saves a checkpoint every N epochs. The final epoch is always saved,
   whether or not `--num_epochs` is a multiple of N.
-- `--resume` restores the model weights, the Adam state and the epoch counter. After loading the
-  optimizer state, `--lr` and `--weight_decay` are reapplied to every parameter group, so the
-  command-line values take effect instead of the checkpoint's. A warning is printed if
-  `voxel_rms`, `tau_lo`, `tau_hi` or `aop_loss_weight` differ from the checkpoint's recorded values.
+- Learning rate is scheduled with `ReduceLROnPlateau` on validation loss: when `avg_val_loss` has
+  not improved for `--lr_patience` epochs (default 5), lr is multiplied by `--lr_factor` (default
+  0.3), down to `--min_lr` (default 1e-6). `--lr` is the starting value. Each epoch's printout
+  includes the lr it used, and a line is printed when lr is reduced. Checkpoints store the
+  scheduler state (`'scheduler'`) and the epoch's lr (`'lr'`).
+- `--resume` restores the model weights, the Adam state (including its current lr), the scheduler
+  state and the epoch counter, so the schedule continues where it stopped. `--lr`, `--lr_factor`,
+  `--lr_patience` and `--min_lr` are ignored on resume; `--weight_decay` is reapplied. A checkpoint
+  without scheduler state (saved before scheduling was added) gets a fresh scheduler starting from
+  its lr, with a warning. A warning is also printed if `voxel_rms`, `tau_lo`, `tau_hi` or
+  `aop_loss_weight` differ from the checkpoint's recorded values.
 ### `events2pol/eval.py` — Complete
 Evaluates a checkpoint against the test set (the `'test'` subset of `EventsToPolDataset`, the only
 script that reads it) and writes `eval_results.csv` (one row per scene) and

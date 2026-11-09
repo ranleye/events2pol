@@ -188,6 +188,11 @@ def main(args):
     # Instantiate model and optimizer
     model = model_arch(num_bins=args.num_bins).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    # Multiplies lr by lr_factor when val loss has not improved for lr_patience epochs.
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='min', factor=args.lr_factor, patience=args.lr_patience,
+        min_lr=args.min_lr,
+    )
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}")
@@ -198,13 +203,20 @@ def main(args):
         checkpoint = torch.load(args.resume, weights_only=True)
         model.load_state_dict(checkpoint['state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer'])
-        # load_state_dict also restores the checkpoint's lr and weight_decay, which would silently
-        # override --lr and --weight_decay. Reapply them; Adam's moment estimates are kept.
+        # load_state_dict restores the checkpoint's lr, which is kept so the schedule continues.
+        # It also restores weight_decay, which is not scheduled, so --weight_decay is reapplied.
         for group in optimizer.param_groups:
-            group['lr'] = args.lr
             group['weight_decay'] = args.weight_decay
+        if 'scheduler' in checkpoint:
+            scheduler.load_state_dict(checkpoint['scheduler'])
+        else:
+            print(f'WARNING: {args.resume} has no scheduler state. Starting a fresh '
+                  'ReduceLROnPlateau from the checkpoint\'s lr.')
         start_epoch = checkpoint['epoch'] + 1
         print(f'Resuming from {args.resume}, epoch {start_epoch}')
+        print(f'Resumed lr={optimizer.param_groups[0]["lr"]:.3g} (--lr ignored). Schedule: '
+              f'factor={scheduler.factor}, patience={scheduler.patience}, '
+              f'min_lr={scheduler.min_lrs[0]:.3g}')
 
         # The checkpoint's optimizer state and weights were trained under its own recorded
         # voxel_rms/tau_lo/tau_hi/aop_loss_weight -- silently resuming under different values
@@ -285,7 +297,15 @@ def main(args):
 
         avg_val_loss = val_loss_total / len(val_loader)
 
-        print(f'Epoch {epoch}: train_loss={avg_loss:.5f}  val_loss={avg_val_loss:.5f}')
+        # lr used for this epoch, read before the scheduler may lower it for the next one.
+        epoch_lr = optimizer.param_groups[0]['lr']
+        scheduler.step(avg_val_loss)
+        next_lr = optimizer.param_groups[0]['lr']
+
+        print(f'Epoch {epoch}: train_loss={avg_loss:.5f}  val_loss={avg_val_loss:.5f}  '
+              f'lr={epoch_lr:.3g}')
+        if next_lr < epoch_lr:
+            print(f'  Val loss plateaued: lr reduced {epoch_lr:.3g} -> {next_lr:.3g}')
 
         # Save checkpoint
         if epoch % args.save_every == 0 or epoch == args.num_epochs:
@@ -294,6 +314,8 @@ def main(args):
                 'epoch': epoch,
                 'state_dict': model.state_dict(),
                 'optimizer': optimizer.state_dict(),
+                'scheduler': scheduler.state_dict(),
+                'lr': epoch_lr,
                 'avg_loss': avg_loss,
                 'avg_val_loss': avg_val_loss,
                 'voxel_rms_path': args.voxel_rms_path,
@@ -327,7 +349,17 @@ if __name__ == '__main__':
                         help='Number of phase bins per voxel (must match pretrained model; 180 '
                              'bins = 1 per degree of the 180 deg polarizer sweep)')
     parser.add_argument('--lr', type=float, default=5e-4,
-                        help='Learning rate for Adam')
+                        help='Initial learning rate for Adam. Ignored with --resume, where the '
+                             'checkpoint\'s current lr and schedule continue.')
+    parser.add_argument('--lr_factor', type=float, default=0.3,
+                        help='Factor ReduceLROnPlateau multiplies lr by when val loss plateaus. '
+                             'Ignored with --resume if the checkpoint has scheduler state.')
+    parser.add_argument('--lr_patience', type=int, default=5,
+                        help='Epochs without val loss improvement before lr is reduced. Ignored '
+                             'with --resume if the checkpoint has scheduler state.')
+    parser.add_argument('--min_lr', type=float, default=1e-6,
+                        help='Lower bound on lr. Ignored with --resume if the checkpoint has '
+                             'scheduler state.')
     parser.add_argument('--weight_decay', type=float, default=0.0,
                         help='L2 weight decay. Increase (e.g. 1e-4) when unfreezing many layers.')
     parser.add_argument('--resume', default=None,
