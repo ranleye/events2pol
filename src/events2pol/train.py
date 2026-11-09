@@ -92,33 +92,49 @@ class EventsToPolDataset(Dataset):
 
     def __getitem__(self, idx):
         events_path, gt_path, _ = self.scenes[idx]
-        H, W = self.sensor_size
+        return load_example(events_path, gt_path, self.num_bins, self.sensor_size, self.voxel_rms)
 
-        with h5py.File(events_path, 'r') as f:
-            raw = f['events'][:]
-            phase_deg = f['phase_deg'][:]
-            start_angle = float(f.attrs['start_angle'])
 
-        x = torch.from_numpy(raw[:, 1].astype(np.float32))
-        y = torch.from_numpy(raw[:, 2].astype(np.float32))
-        p = torch.from_numpy(raw[:, 3].astype(np.float32)) * 2.0 - 1.0  # {0,1} → {-1,1}
-        phase = torch.from_numpy(phase_deg.astype(np.float32))
+def load_example(events_path, gt_path, num_bins, sensor_size, voxel_rms=None):
+    """
+    Loads one (events file, GT file) pair into model input and target tensors. Used by
+    EventsToPolDataset and by scripts that work on a single file (visualize_prediction.py).
 
-        voxel = build_phase_voxel(
-            x, y, phase, p, start_angle, self.num_bins, sensor_size=(H, W)
-        )
-        if self.voxel_rms is not None:
-            voxel = voxel / self.voxel_rms
+    Args:
+        events_path: phase-tagged event .hdf5 (schema in EventsToPolDataset's docstring)
+        gt_path:     GT .npy, (2, H, W) float32 [DoLP, AoP_radians]
+        num_bins:    number of phase bins in the voxel grid
+        sensor_size: (H, W) tuple
+        voxel_rms:   if given, the voxel is divided by this constant
 
-        # Load GT: (2, H, W) [DoLP, AoP_radians]
-        label = np.load(gt_path)
-        dolp = torch.from_numpy(label[0])
-        aop = torch.from_numpy(label[1])
-        sin_aop = torch.sin(2.0 * aop)
-        cos_aop = torch.cos(2.0 * aop)
-        gt = torch.stack([dolp, sin_aop, cos_aop], dim=0)  # (3, H, W)
+    Returns:
+        {'voxel': (num_bins, H, W) tensor, 'gt': (3, H, W) tensor [DoLP, sin(2*AoP), cos(2*AoP)]}
+    """
+    H, W = sensor_size
 
-        return {'voxel': voxel, 'gt': gt}
+    with h5py.File(events_path, 'r') as f:
+        raw = f['events'][:]
+        phase_deg = f['phase_deg'][:]
+        start_angle = float(f.attrs['start_angle'])
+
+    x = torch.from_numpy(raw[:, 1].astype(np.float32))
+    y = torch.from_numpy(raw[:, 2].astype(np.float32))
+    p = torch.from_numpy(raw[:, 3].astype(np.float32)) * 2.0 - 1.0  # {0,1} → {-1,1}
+    phase = torch.from_numpy(phase_deg.astype(np.float32))
+
+    voxel = build_phase_voxel(x, y, phase, p, start_angle, num_bins, sensor_size=(H, W))
+    if voxel_rms is not None:
+        voxel = voxel / voxel_rms
+
+    # Load GT: (2, H, W) [DoLP, AoP_radians]
+    label = np.load(gt_path)
+    dolp = torch.from_numpy(label[0])
+    aop = torch.from_numpy(label[1])
+    sin_aop = torch.sin(2.0 * aop)
+    cos_aop = torch.cos(2.0 * aop)
+    gt = torch.stack([dolp, sin_aop, cos_aop], dim=0)  # (3, H, W)
+
+    return {'voxel': voxel, 'gt': gt}
 
 
 # ---------------------------------------------------------------------------

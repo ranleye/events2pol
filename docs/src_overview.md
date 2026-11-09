@@ -681,6 +681,10 @@ Trains `UNet_v2`.
   must match 1:1: unlike the older bias-variant convention, every rotation-augmented variant has
   its own distinct GT, never one shared across variants of the same physical scene, so discovery
   needs no scene-grouping regex.
+- Loading one (events, GT) pair is done by the module-level `load_example()`, which
+  `EventsToPolDataset.__getitem__` calls and which `visualize_prediction.py` also uses. It builds
+  the phase voxel, divides it by `voxel_rms` if given, and converts the GT to
+  `[DoLP, sin(2*AoP), cos(2*AoP)]`.
 - Discovery itself is a flat glob (`glob.glob(os.path.join(events_root, '*.hdf5'))` under
   `data_dir/<subset>/`) paired by exact scene-name match against `gt_dir/<subset>/<scene_name>.npy`
   -- scenes with no matching GT file are silently skipped, not errored, and there is no legacy
@@ -732,6 +736,20 @@ prediction-versus-ground-truth visualizations including difference images. AoP i
   are fully transparent in the AoP images. GT AoP and the AoP difference image are masked by GT
   DoLP; predicted AoP is masked by predicted DoLP. The AoP images are plotted in radians.
 - Metric functions are imported from `utils/eval_utils.py`.
+
+### `events2pol/visualize_prediction.py` — Complete
+Runs a checkpoint on one events file and saves a 2x2 figure of GT vs. predicted DoLP (top row,
+`inferno`, 0-1) and AoP (bottom row, `hsv`, 0-pi), named `<checkpoint>_<scene>.png` in
+`--output_dir` (default `viz/`). Takes `--checkpoint_path`, `--events_path` and `--gt_path`
+directly instead of a dataset directory.
+
+- Loads the model with `eval.load_model()` and the example with `train.load_example()`, using the
+  checkpoint's own `voxel_rms`.
+- DoLP and AoP are derived from the model output as in `eval.py`: `sigmoid` on channel 0, and
+  `0.5 * atan2(sin, cos)` shifted to [0, pi) with `shift_aop_range()`.
+- With `--mask` (default; `--no-mask` disables), AoP pixels with DoLP at or below the checkpoint's
+  `tau_lo` are transparent: GT AoP is masked by GT DoLP, predicted AoP by predicted DoLP.
+- `--device` takes a GPU index or `cpu`.
 
 ### `events2pol/utils/eval_utils.py` — Complete
 Metric and display functions used by `eval.py`. Masks are boolean arrays; a masked metric with no
