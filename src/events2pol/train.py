@@ -191,7 +191,7 @@ def main(args):
     # Multiplies lr by lr_factor when val loss has not improved for lr_patience epochs.
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='min', factor=args.lr_factor, patience=args.lr_patience,
-        min_lr=args.min_lr,
+        min_lr=args.min_lr, threshold=args.lr_threshold, threshold_mode=args.lr_threshold_mode,
     )
 
     total_params = sum(p.numel() for p in model.parameters())
@@ -216,7 +216,8 @@ def main(args):
         print(f'Resuming from {args.resume}, epoch {start_epoch}')
         print(f'Resumed lr={optimizer.param_groups[0]["lr"]:.3g} (--lr ignored). Schedule: '
               f'factor={scheduler.factor}, patience={scheduler.patience}, '
-              f'min_lr={scheduler.min_lrs[0]:.3g}')
+              f'min_lr={scheduler.min_lrs[0]:.3g}, threshold={scheduler.threshold}, '
+              f'threshold_mode={scheduler.threshold_mode}')
 
         # The checkpoint's optimizer state and weights were trained under its own recorded
         # voxel_rms/tau_lo/tau_hi/aop_loss_weight -- silently resuming under different values
@@ -360,6 +361,14 @@ if __name__ == '__main__':
     parser.add_argument('--min_lr', type=float, default=1e-6,
                         help='Lower bound on lr. Ignored with --resume if the checkpoint has '
                              'scheduler state.')
+    parser.add_argument('--lr_threshold', type=float, default=1e-4,
+                        help='Minimum val loss improvement that resets the patience count. See '
+                             '--lr_threshold_mode. Ignored with --resume if the checkpoint has '
+                             'scheduler state.')
+    parser.add_argument('--lr_threshold_mode', choices=['rel', 'abs'], default='rel',
+                        help="'rel': an epoch improves if val loss < best * (1 - lr_threshold). "
+                             "'abs': if val loss < best - lr_threshold. Ignored with --resume if "
+                             'the checkpoint has scheduler state.')
     parser.add_argument('--weight_decay', type=float, default=0.0,
                         help='L2 weight decay. Increase (e.g. 1e-4) when unfreezing many layers.')
     parser.add_argument('--resume', default=None,
