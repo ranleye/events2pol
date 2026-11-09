@@ -14,6 +14,16 @@ from torch.utils.data import DataLoader
 from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
 from events2pol.utils.phase_voxel import build_phase_voxel
 
+# Defaults for the ReduceLROnPlateau args. The argparse defaults are None so that, on resume, an
+# arg that was not passed can be told apart from one that was (see main()).
+SCHEDULER_DEFAULTS = {
+    'lr_factor': 0.3,
+    'lr_patience': 5,
+    'min_lr': 1e-6,
+    'lr_threshold': 1e-4,
+    'lr_threshold_mode': 'rel',
+}
+
 # ---------------------------------------------------------------------------
 # Dataset
 # ---------------------------------------------------------------------------
@@ -188,10 +198,17 @@ def main(args):
     # Instantiate model and optimizer
     model = model_arch(num_bins=args.num_bins).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    # Multiplies lr by lr_factor when val loss has not improved for lr_patience epochs.
+    # Multiplies lr by lr_factor when val loss has not improved for lr_patience epochs. Scheduler
+    # args left unset (None) take their defaults here; on resume from a checkpoint with scheduler
+    # state, unset ones instead keep the checkpoint's values (see below).
+    sched = {
+        key: getattr(args, key) if getattr(args, key) is not None else default
+        for key, default in SCHEDULER_DEFAULTS.items()
+    }
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='min', factor=args.lr_factor, patience=args.lr_patience,
-        min_lr=args.min_lr, threshold=args.lr_threshold, threshold_mode=args.lr_threshold_mode,
+        optimizer, mode='min', factor=sched['lr_factor'], patience=sched['lr_patience'],
+        min_lr=sched['min_lr'], threshold=sched['lr_threshold'],
+        threshold_mode=sched['lr_threshold_mode'],
     )
 
     total_params = sum(p.numel() for p in model.parameters())
@@ -209,6 +226,18 @@ def main(args):
             group['weight_decay'] = args.weight_decay
         if 'scheduler' in checkpoint:
             scheduler.load_state_dict(checkpoint['scheduler'])
+            # Apply only the scheduler args passed explicitly on this command line. The scheduler
+            # reads these attributes at every step, so changing them here takes effect directly.
+            # Its best loss and bad-epoch count are kept as saved.
+            overrides = {
+                'factor': args.lr_factor, 'patience': args.lr_patience,
+                'threshold': args.lr_threshold, 'threshold_mode': args.lr_threshold_mode,
+            }
+            for attr, value in overrides.items():
+                if value is not None:
+                    setattr(scheduler, attr, value)
+            if args.min_lr is not None:
+                scheduler.min_lrs = [args.min_lr] * len(optimizer.param_groups)
         else:
             print(f'WARNING: {args.resume} has no scheduler state. Starting a fresh '
                   'ReduceLROnPlateau from the checkpoint\'s lr.')
@@ -352,23 +381,24 @@ if __name__ == '__main__':
     parser.add_argument('--lr', type=float, default=5e-4,
                         help='Initial learning rate for Adam. Ignored with --resume, where the '
                              'checkpoint\'s current lr and schedule continue.')
-    parser.add_argument('--lr_factor', type=float, default=0.3,
-                        help='Factor ReduceLROnPlateau multiplies lr by when val loss plateaus. '
-                             'Ignored with --resume if the checkpoint has scheduler state.')
-    parser.add_argument('--lr_patience', type=int, default=5,
-                        help='Epochs without val loss improvement before lr is reduced. Ignored '
-                             'with --resume if the checkpoint has scheduler state.')
-    parser.add_argument('--min_lr', type=float, default=1e-6,
-                        help='Lower bound on lr. Ignored with --resume if the checkpoint has '
-                             'scheduler state.')
-    parser.add_argument('--lr_threshold', type=float, default=1e-4,
+    # Scheduler args: default None, filled from SCHEDULER_DEFAULTS in main(). With --resume, only
+    # the ones passed explicitly override the checkpoint's saved schedule.
+    resume_note = ' With --resume, overrides the checkpoint\'s value only if passed.'
+    parser.add_argument('--lr_factor', type=float, default=None,
+                        help='Factor ReduceLROnPlateau multiplies lr by when val loss plateaus, '
+                             'strictly between 0 and 1 (default 0.3).' + resume_note)
+    parser.add_argument('--lr_patience', type=int, default=None,
+                        help='Epochs without val loss improvement before lr is reduced '
+                             '(default 5).' + resume_note)
+    parser.add_argument('--min_lr', type=float, default=None,
+                        help='Lower bound on lr (default 1e-6).' + resume_note)
+    parser.add_argument('--lr_threshold', type=float, default=None,
                         help='Minimum val loss improvement that resets the patience count. See '
-                             '--lr_threshold_mode. Ignored with --resume if the checkpoint has '
-                             'scheduler state.')
-    parser.add_argument('--lr_threshold_mode', choices=['rel', 'abs'], default='rel',
+                             '--lr_threshold_mode (default 1e-4).' + resume_note)
+    parser.add_argument('--lr_threshold_mode', choices=['rel', 'abs'], default=None,
                         help="'rel': an epoch improves if val loss < best * (1 - lr_threshold). "
-                             "'abs': if val loss < best - lr_threshold. Ignored with --resume if "
-                             'the checkpoint has scheduler state.')
+                             "'abs': if val loss < best - lr_threshold (default 'rel')."
+                             + resume_note)
     parser.add_argument('--weight_decay', type=float, default=0.0,
                         help='L2 weight decay. Increase (e.g. 1e-4) when unfreezing many layers.')
     parser.add_argument('--resume', default=None,
@@ -389,5 +419,9 @@ if __name__ == '__main__':
                         help='Print compute_loss() component breakdowns for the first batch of '
                              'every epoch (train and validation).')
     args = parser.parse_args()
+    # ReduceLROnPlateau checks this in its constructor, but not when the attribute is overridden
+    # on resume, so it is checked here for both cases.
+    if args.lr_factor is not None and not 0 < args.lr_factor < 1:
+        parser.error('--lr_factor must be strictly between 0 and 1')
     main(args)
 

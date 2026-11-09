@@ -708,10 +708,15 @@ Trains `UNet_v2`.
   includes the lr it used, and a line is printed when lr is reduced. Checkpoints store the
   scheduler state (`'scheduler'`) and the epoch's lr (`'lr'`).
 - `--resume` restores the model weights, the Adam state (including its current lr), the scheduler
-  state and the epoch counter, so the schedule continues where it stopped. `--lr` and all
-  `--lr_*`/`--min_lr` scheduler arguments are ignored on resume; `--weight_decay` is reapplied. A checkpoint
-  without scheduler state (saved before scheduling was added) gets a fresh scheduler starting from
-  its lr, with a warning. A warning is also printed if `voxel_rms`, `tau_lo`, `tau_hi` or
+  state and the epoch counter, so the schedule continues where it stopped. `--lr` is ignored on
+  resume; `--weight_decay` is reapplied. The scheduler arguments (`--lr_factor`, `--lr_patience`,
+  `--min_lr`, `--lr_threshold`, `--lr_threshold_mode`) default to `None` in argparse and are
+  filled from the module-level `SCHEDULER_DEFAULTS` dict; on resume, only the ones passed
+  explicitly override the checkpoint's saved values, and the saved best loss and bad-epoch count
+  are kept. `--lr_factor` is checked to lie strictly between 0 and 1. A checkpoint without
+  scheduler state (saved before scheduling was added) gets a fresh scheduler starting from its lr,
+  built from the passed arguments or the defaults, with a warning. The resume printout shows the
+  effective schedule settings. A warning is also printed if `voxel_rms`, `tau_lo`, `tau_hi` or
   `aop_loss_weight` differ from the checkpoint's recorded values.
 ### `events2pol/eval.py` — Complete
 Evaluates a checkpoint against the test set (the `'test'` subset of `EventsToPolDataset`, the only
