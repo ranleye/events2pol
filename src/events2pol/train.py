@@ -198,6 +198,11 @@ def main(args):
         checkpoint = torch.load(args.resume, weights_only=True)
         model.load_state_dict(checkpoint['state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer'])
+        # load_state_dict also restores the checkpoint's lr and weight_decay, which would silently
+        # override --lr and --weight_decay. Reapply them; Adam's moment estimates are kept.
+        for group in optimizer.param_groups:
+            group['lr'] = args.lr
+            group['weight_decay'] = args.weight_decay
         start_epoch = checkpoint['epoch'] + 1
         print(f'Resuming from {args.resume}, epoch {start_epoch}')
 

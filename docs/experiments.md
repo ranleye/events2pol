@@ -23,6 +23,13 @@ and the main takeaways. Planned experiments are at the end. Code and theory are 
   `data/indoor_50/indoor_50_gt/scene_I<N>.h5`, as curated at the end of E11 -- see
   `src_overview.md`'s "Dataset quality checks" section for the full layout) of static indoor
   scenes, EVK4 and FLIR mounted 2-3 inches apart, about 6-7 ft from the scene.
+- `scene_b3` bias-sweep results: `data/bias_eval/scene_b3_masked/` (E6 onward) is the run with
+  hot-pixel masking and the `_raw_r` columns. `data/bias_eval/scene_b3/` is an earlier run without
+  masking; its npz files have no `pixel_counts` or `mask` keys.
+- Training and evaluation (P5 onward) run on a remote Linux machine (shared cluster, 4 CPUs
+  guaranteed, with a GPU), in bash from the repository root with the project's `.venv` activated
+  (`pip install -e .`, which installs `opencv-python-headless`; the GUI build fails there for lack
+  of `libGL.so.1`). DataLoaders use `--num_workers 4`.
 
 ---
 
@@ -129,7 +136,7 @@ reported.
 
 **Reproducible:** the same computation on `data/bias_eval/scene_b3_masked/arrays/` gives slightly
 different numbers for these configurations, because 14–15 hot pixels per set are now excluded.
-The pre-masking arrays were overwritten.
+An earlier unmasked run is kept in `data/bias_eval/scene_b3/arrays/`.
 
 ### E5. Hot pixels (2026-09-30)
 
@@ -703,6 +710,45 @@ chosen split from `data/indoor_50/indoor_50_events`/`indoor_50_events_aug`/`indo
 `check_split_dolp_distribution.py` reproduces the DoLP statistics/plot from the resulting
 `data/indoor_50/splits/gt/`.
 
+### E14. Data-loading speed of `build_phase_voxel()` (2026-11-03)
+
+**Question.** One training epoch of P5 (50 samples, 6 workers, GPU) took about 32 minutes. Where
+does the time go?
+
+**Procedure.** On `scene_I65_cropL_rot0` (32,484,413 events), time the hdf5 read, the original
+`build_phase_voxel()` (one pass over all events per bin, 180 passes), a one-pass version (each event
+added to its two adjacent bins with `index_add_`), and one UNet_v2 forward and backward pass at
+batch size 1. Run locally (Windows, CPU only) and on the remote machine. Compare the two voxels
+element by element, also with a +90 degree phase shift, and on random inputs with `num_bins` of 1,
+2, 7 and 180, including events exactly on bin edges and phases outside one period.
+
+**Results.**
+
+| Step | Local | Remote |
+|---|---|---|
+| hdf5 read | 0.85 s | 1.27 s |
+| Original voxel, 1 thread | 47–52 s | 196 s |
+| One-pass voxel, 1 thread | 0.9 s | 3.2 s |
+| Forward and backward pass (GPU, after warm-up) | – | 0.16 s |
+
+- DataLoader workers run 1 thread each, so the 1-thread times apply during training: about 196 s
+  per sample across 6 workers matches the 32-minute epoch. With 60 threads the original took 710 s
+  on the remote machine (16-CPU quota).
+- The two versions agree to float32 precision for `num_bins >= 2` (largest difference 2e-5 relative
+  to the element's value, identical nonzero elements). A +90 degree shift still equals a roll by 90
+  bins. At `num_bins = 1` the original gives each event a weight of 0.5 to 1 and the one-pass
+  version exactly 1.
+- 35 hot pixels (OFF only, about 913,000 events each) hold 98.4% of the file's events.
+
+**Takeaways.**
+- `build_phase_voxel()` now uses the one-pass version. Data loading (about 4.5 s per sample per
+  worker on the remote machine) still takes longer than the GPU step.
+- Storing voxels on disk was not pursued: about 221 MB per sample at float32, and `num_bins`
+  would be fixed.
+
+**Reproducible:** the timing and comparison scripts were temporary. The original implementation
+is in `utils/phase_voxel.py` at commit `ffcaf9f`.
+
 ---
 
 ## Planned
@@ -776,3 +822,61 @@ Fit `log(static / rotation)` with that section's model plus a constant.
 sign and similar size in every configuration. A dependence near zero, or one that changes sign
 between configurations, means the static rate differs for another reason. On `scene_b3` only the
 product of `beta` and the geometry term is identifiable.
+
+### P5. Overfit one `indoor_50` scene
+
+**Question.** Can the model fit a single example almost exactly? This checks data loading, the
+voxel grid, the loss, the AoP mask, the angle convention and GT alignment together. A low loss is
+necessary but not sufficient: one scene can be memorized despite a small misalignment.
+
+**Procedure.** One training-split scene with many events and a fair share of GT DoLP >= 0.07,
+`cropL_rot0` variant only (no rotation augmentation). Provisional AoP ramp `tau_lo = 0.03`,
+`tau_hi = 0.07`.
+
+`EventsToPolDataset` needs non-empty `training/` and `validation/` folders (`test/` for `eval.py`),
+so all three hold the same scene. `training/` holds 50 symlinked copies under different names, so
+one epoch is 50 steps rather than 1, which reduces per-epoch overhead (validation pass, worker
+start-up) and the number of checkpoints:
+```
+S=scene_I65_cropL_rot0
+SRC=data/indoor_50/splits; OF=data/overfit/one
+mkdir -p $OF/{events,gt}/{training,validation,test}
+EV=$(realpath $SRC/events/training/$S.hdf5); GT=$(realpath $SRC/gt/training/$S.npy)
+for i in $(seq -w 0 49); do
+  ln -s "$EV" $OF/events/training/${S}_c$i.hdf5; ln -s "$GT" $OF/gt/training/${S}_c$i.npy
+done
+for sub in validation test; do
+  ln -s "$EV" $OF/events/$sub/$S.hdf5; ln -s "$GT" $OF/gt/$sub/$S.npy
+done
+
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_one --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 1 --num_workers 4 --num_epochs 40 --save_every 5 \
+  --tau_lo 0.03 --tau_hi 0.07 --debug_loss 2>&1 | tee -a overfit_one.log
+
+python -m events2pol.eval --checkpoint_path checkpoints/overfit_one/e2p_unet_epoch040.pth \
+  --data_dir $OF/events --gt_dir $OF/gt --output_dir eval_output/overfit_one
+```
+
+**Expected result if the pipeline is correct.** `loss_dolp` falls to about 0.01; `loss_aop` (radians)
+falls to a few degrees, from about pi/4 = 0.785 for random angles; `val_loss` is close to
+`train_loss`, since both read the same file and the model has no dropout or batch normalization.
+The `eval.py` difference images show no structure along object edges (GT misalignment) and no
+uniform AoP offset (angle convention). If `frac_nonzero` from `--debug_loss` is near 0, the scene
+has too few pixels above `tau_lo` to test the AoP loss.
+
+### P6. Overfit about 5 varied `indoor_50` scenes
+
+**Question.** Does fitting still succeed across different content? Per-scene angle or
+normalization errors show up as training loss that stops falling, and the run exercises the mask
+and batching across scenes.
+
+**Procedure.** Five training-split `cropL_rot0` files: two of mostly high GT DoLP, two of mostly low
+GT DoLP, and the one with the fewest events, chosen from each file's event count, mean GT DoLP and
+fraction of pixels >= 0.07. Same layout as P5 (`data/overfit/five`) with 10 copies of each scene in
+`training/` and one in `validation/` and `test/`. Same command as P5 with `--batch_size 2
+--num_epochs 80 --save_every 10`, then `eval.py` on epoch 80.
+
+**Expected result.** Training loss falls to near the P5 level. In `eval_results.csv`, no scene has
+a `mae_dolp` or `mce_aop_masked` far worse than the others. For low-DoLP scenes `mce_aop_masked`
+rests on few pixels, so only `mae_dolp` is judged there.

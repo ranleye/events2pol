@@ -699,8 +699,10 @@ Trains `UNet_v2`.
   nothing here auto-picks a "best" one).
 - `--save_every N` (default 1) saves a checkpoint every N epochs. The final epoch is always saved,
   whether or not `--num_epochs` is a multiple of N.
-- `plot_grad_flow()` writes per-layer average-gradient plots during training.
-
+- `--resume` restores the model weights, the Adam state and the epoch counter. After loading the
+  optimizer state, `--lr` and `--weight_decay` are reapplied to every parameter group, so the
+  command-line values take effect instead of the checkpoint's. A warning is printed if
+  `voxel_rms`, `tau_lo`, `tau_hi` or `aop_loss_weight` differ from the checkpoint's recorded values.
 ### `events2pol/eval.py` — Complete
 Evaluates a checkpoint against the test set (the `'test'` subset of `EventsToPolDataset`, the only
 script that reads it) and writes `eval_results.csv` (one row per scene) and
@@ -896,7 +898,9 @@ configuration. The terminal shows one line per set per configuration.
 - `noise_rates()`: per-pixel ON and OFF noise rates from the static recording.
 - `estimate_threshold_ratio()`: subtracts noise-rate-scaled counts from ON and OFF totals and
   divides, estimating the contrast threshold ratio. Returns `NaN` when the noise-corrected ON
-  count is non-positive.
+  count is non-positive. A non-positive noise-corrected OFF count is not rejected: it gives a
+  ratio <= 0, and that sample counts as valid in `Q` and SNR. In `scene_b3_masked` (E6), 336 of
+  9,558 finite ratios are <= 0, spread over 29 of 42 configurations and none in E6's table.
 - `raw_threshold_ratios()`: per-period `OFF / ON` from a patch's histograms, without noise
   subtraction; `NaN` for a zero ON count or a dropped patch. It makes each period close exactly,
   and its error is bounded (see **Threshold ratio and the static noise reference**). `main()`
@@ -1024,7 +1028,8 @@ r_hat / r - 1 ~ f * (N_on/S_on - N_off/S_off) = f * (N_on/S_on) * (1 - rho/r),  
   signal dominates and a large one where noise dominates. As `f * N_on` approaches `S_on`, the
   denominator approaches zero and `r_hat` becomes very large, negative, or undefined.
   `estimate_threshold_ratio()` returns `NaN` whenever the corrected ON count is not positive, and
-  that sample is dropped. (It does so even in the exact-cancellation case, where numerator and
+  that sample is dropped; a negative ratio from a negative corrected OFF count is kept (see
+  `estimate_threshold_ratio()` above). (It does so even in the exact-cancellation case, where numerator and
   denominator would both be negative with the correct ratio.)
 
 Whether `eps` is proportional to `N` depends on the source of the error:
