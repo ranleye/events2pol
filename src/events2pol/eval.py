@@ -12,7 +12,9 @@ Evaluates checkpoint against test set
 (2) Visualizes predicted values vs. ground truth
     - DoLP > tau_lo mask applied to AoP (GT DoLP for GT AoP and the difference image, predicted
       DoLP for predicted AoP)
-    - Difference images for both DoLP and AoP
+    - Difference images for both DoLP and AoP, each with symmetric colour limits at the
+      DIFF_PERCENTILE-th percentile of |difference| (AoP: over the GT-masked pixels when masking
+      is on), stated in the panel title
 
 Notes:
   - AoP is recovered via 0.5 * atan2(sin, cos) for both GT and prediction (for visualization only;
@@ -44,9 +46,13 @@ from tqdm import tqdm
 
 from events2pol.train import EventsToPolDataset
 from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
-from events2pol.utils.eval_utils import shift_aop_range, psnr, mae, aop_weight, circular_error_from_vectors
+from events2pol.utils.eval_utils import (
+    shift_aop_range, psnr, mae, aop_weight, circular_error_from_vectors, diff_display_scale,
+)
 
 _REQUIRED_CHECKPOINT_KEYS = ('voxel_rms', 'tau_lo', 'tau_hi')
+# Percentile of |difference| used as the colour limit of the difference images.
+DIFF_PERCENTILE = 99.0
 
 def load_model(args, device):
     model = model_arch(num_bins=args.num_bins)
@@ -121,8 +127,11 @@ def evaluate_scene(model, scene, scene_name, device, out_path, checkpoint_name, 
     # DoLP - difference image
     dolp_diff = pred_dolp - gt_dolp
 
-    im3 = axes[0,2].imshow(dolp_diff, cmap='coolwarm', vmin=-1, vmax=1)
-    axes[0,2].set_title('Difference (DoLP)')
+    dolp_scale = diff_display_scale(dolp_diff, percentile=DIFF_PERCENTILE, fallback=1.0)
+
+    im3 = axes[0,2].imshow(dolp_diff, cmap='coolwarm', vmin=-dolp_scale, vmax=dolp_scale)
+    axes[0,2].set_title(f'Difference (DoLP)\nscale: ±{dolp_scale:.3f} '
+                        f'(p{DIFF_PERCENTILE:g} |diff|)')
     axes[0,2].axis('off')
     plt.colorbar(im3, ax=axes[0,2], fraction=0.046, pad=0.04)
 
@@ -150,12 +159,19 @@ def evaluate_scene(model, scene, scene_name, device, out_path, checkpoint_name, 
     # Wrapped difference image, range is [-pi / 2, pi / 2)
     aop_diff = (aop_diff + np.pi / 2) % np.pi - (np.pi / 2)
 
+    # After wrapping, |aop_diff| is the circular error, so a symmetric scale is valid. With
+    # masking on, the scale comes from the drawn (GT-masked) pixels only, since hidden low-DoLP
+    # pixels have near-random AoP and would otherwise set it.
+    aop_scale = diff_display_scale(aop_diff, gt_mask if mask else None,
+                                   percentile=DIFF_PERCENTILE, fallback=np.pi / 2)
+
     if mask:
-        im6 = axes[1,2].imshow(aop_diff, cmap="coolwarm", alpha=gt_mask.astype(float), vmin=-np.pi/2, vmax=np.pi/2)
+        im6 = axes[1,2].imshow(aop_diff, cmap="coolwarm", alpha=gt_mask.astype(float), vmin=-aop_scale, vmax=aop_scale)
     else:
-        im6 = axes[1,2].imshow(aop_diff, cmap="coolwarm", vmin=-np.pi/2, vmax=np.pi/2)    
-    
-    axes[1,2].set_title('Difference (AoP)')
+        im6 = axes[1,2].imshow(aop_diff, cmap="coolwarm", vmin=-aop_scale, vmax=aop_scale)
+
+    axes[1,2].set_title(f'Difference (AoP, rad)\nscale: ±{aop_scale:.3f} rad '
+                        f'({np.degrees(aop_scale):.1f}°, p{DIFF_PERCENTILE:g} |diff|)')
     axes[1,2].axis('off')
     plt.colorbar(im6, ax=axes[1,2], fraction=0.046, pad=0.04)
 

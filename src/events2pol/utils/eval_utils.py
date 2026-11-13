@@ -28,6 +28,19 @@ def aop_weight(gt_dolp, tau_lo, tau_hi):
     """
     return np.clip((gt_dolp - tau_lo) / (tau_hi - tau_lo), 0.0, 1.0)
 
+def diff_display_scale(diff, mask=None, percentile=99.0, fallback=1.0):
+    """
+    Symmetric colour limit for a signed difference image: the given percentile of |diff| over the
+    pixels selected by the boolean mask (all pixels if mask is None). Pixels beyond it saturate.
+    Returns fallback if no pixel is selected or the percentile is 0, since limits of +/-0 would
+    map every pixel to one colour.
+    """
+    values = np.abs(diff if mask is None else diff[mask])
+    if values.size == 0:
+        return fallback
+    scale = float(np.percentile(values, percentile))
+    return scale if scale > 0 else fallback
+
 def circular_error_from_vectors(pred_sin, pred_cos, gt_sin, gt_cos, eps=1e-8):
     """
     Per-pixel circular AoP error in radians, from raw (sin(2*AoP), cos(2*AoP)) vector pairs -- the
