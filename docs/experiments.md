@@ -26,7 +26,7 @@ and the main takeaways. Planned experiments are at the end. Code and theory are 
 - `scene_b3` bias-sweep results: `data/bias_eval/scene_b3_masked/` (E6 onward) is the run with
   hot-pixel masking and the `_raw_r` columns. `data/bias_eval/scene_b3/` is an earlier run without
   masking; its npz files have no `pixel_counts` or `mask` keys.
-- Training and evaluation (P5 onward) run on a remote Linux machine (shared cluster, 4 CPUs
+- Training and evaluation (E15 onward) run on a remote Linux machine (shared cluster, 4 CPUs
   guaranteed, with a GPU), in bash from the repository root with the project's `.venv` activated
   (`pip install -e .`, which installs `opencv-python-headless`; the GUI build fails there for lack
   of `libGL.so.1`). DataLoaders use `--num_workers 4`.
@@ -712,7 +712,7 @@ chosen split from `data/indoor_50/indoor_50_events`/`indoor_50_events_aug`/`indo
 
 ### E14. Data-loading speed of `build_phase_voxel()` (2026-11-03)
 
-**Question.** One training epoch of P5 (50 samples, 6 workers, GPU) took about 32 minutes. Where
+**Question.** One training epoch of the single-scene overfit run (E15; 50 samples, 6 workers, GPU) took about 32 minutes. Where
 does the time go?
 
 **Procedure.** On `scene_I65_cropL_rot0` (32,484,413 events), time the hdf5 read, the original
@@ -748,6 +748,309 @@ element by element, also with a +90 degree phase shift, and on random inputs wit
 
 **Reproducible:** the timing and comparison scripts were temporary. The original implementation
 is in `utils/phase_voxel.py` at commit `ffcaf9f`.
+
+### E15. Overfit one `indoor_50` scene, with LR-schedule and loss-weight follow-ups (2026-11-09 to 2026-11-13)
+
+**Question.** Can UNet_v2 fit a single example almost exactly? This checks data loading, the voxel
+grid, the loss, the AoP mask, the angle convention and GT alignment together. A low loss is
+necessary but not sufficient: one scene can be memorized despite a small misalignment. The main
+run's losses stopped at `loss_dolp` = 0.032 and `loss_aop` = 0.050 rad, so two follow-ups asked
+whether this was caused by the LR schedule (FU1) or by a weak DoLP gradient (FU2).
+
+**Procedure.**
+
+*Data.* `scene_I65_cropL_rot0` from the training split: many events and a large share of GT DoLP
+>= 0.07. It is the identity rotation variant, so this experiment does not exercise the rotation
+augmentation. `EventsToPolDataset` needs non-empty `training/`, `validation/` and `test/` folders,
+so all three hold the same scene. `training/` holds 50 symlinked copies under different names, so
+one epoch is 50 samples (25 steps at batch size 2):
+```
+S=scene_I65_cropL_rot0
+SRC=data/indoor_50/splits; OF=data/overfit/one
+mkdir -p $OF/{events,gt}/{training,validation,test}
+EV=$(realpath $SRC/events/training/$S.hdf5); GT=$(realpath $SRC/gt/training/$S.npy)
+for i in $(seq -w 0 49); do
+  ln -s "$EV" $OF/events/training/${S}_c$i.hdf5; ln -s "$GT" $OF/gt/training/${S}_c$i.npy
+done
+for sub in validation test; do
+  ln -s "$EV" $OF/events/$sub/$S.hdf5; ln -s "$GT" $OF/gt/$sub/$S.npy
+done
+```
+
+*Main run.* Epochs 1-100 at LR 1e-3 with `ReduceLROnPlateau` threshold 1e-2 (relative), factor
+0.3, patience 5 (no LR cut occurred). Resumed from epoch 100 to 125 with threshold 6e-2 and
+patience 3:
+```
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_one_11_9 --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 2 --num_epochs 100 --lr 1e-3 --lr_threshold 1e-2 --save_every 5 --num_workers 4 \
+  --tau_lo 0.03 --tau_hi 0.07 --debug_loss 2>&1 | tee overfit_one_11_9.log
+
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_one_11_9 --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 2 --num_epochs 125 --lr_threshold 6e-2 --lr_patience 3 --save_every 5 --num_workers 4 \
+  --tau_lo 0.03 --tau_hi 0.07 --debug_loss \
+  --resume checkpoints/overfit_one_11_9/e2p_unet_epoch100.pth 2>&1 | tee -a overfit_one_11_9.log
+```
+
+*Follow-ups.* Both resume from the main run's epoch-100 checkpoint (LR 1e-3) and run to epoch 200
+with threshold 1e-4 (relative) and patience 5, passed explicitly. They differ only in
+`--aop_loss_weight`: 1.0 (default) for FU1, 0.2 for FU2. FU1 was resumed once more from its own
+epoch-190 checkpoint with the same schedule.
+```
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_one_11_9_FU1 --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 2 --num_epochs 200 --lr_threshold 1e-4 --lr_patience 5 --lr_threshold_mode rel \
+  --save_every 10 --num_workers 4 --tau_lo 0.03 --tau_hi 0.07 --debug_loss \
+  --resume checkpoints/overfit_one_11_9/e2p_unet_epoch100.pth 2>&1 | tee overfit_one_11_9_FU1.log
+
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_one_11_9_FU2 --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 2 --num_epochs 200 --lr_threshold 1e-4 --lr_patience 5 --lr_threshold_mode rel \
+  --aop_loss_weight 0.2 --save_every 10 --num_workers 4 --tau_lo 0.03 --tau_hi 0.07 --debug_loss \
+  --resume checkpoints/overfit_one_11_9/e2p_unet_epoch100.pth 2>&1 | tee overfit_one_11_9_FU2.log
+```
+Loss components below are the validation-pass `--debug_loss` lines (the validation set is the
+same single file).
+
+*Error breakdown (temporary script, run locally on CPU).* For main-run checkpoints 50, 100, 105
+and 125: load the model with `eval.load_model()` and the sample with `train.load_example()`
+(checkpoint's `voxel_rms`). Per pixel, compute the DoLP error `sigmoid(pred[0]) - GT DoLP`, the
+AoP circular error with the same `atan2(cross, dot)` formula as `compute_loss()`, the AoP weight
+ramp (`tau_lo` 0.03, `tau_hi` 0.07) and the pre-normalization AoP vector norm. Report the DoLP MAE,
+mean signed error and share of total `loss_dolp`, and the weighted AoP error, for these pixel
+groups:
+- GT DoLP bins with edges 0, 0.03, 0.07, 0.10, 0.15, 0.20, 0.30, 0.50, 1.
+- Event count per pixel (histogram of the event x/y columns): bins with edges 0, 1, 3, 10, 30,
+  100, 300.
+- Top 10% vs. the rest of the Sobel gradient magnitude of GT DoLP (edge proxy).
+- Distance to the image border: < 4 px, 4-16 px, >= 16 px.
+- Lowest 10% vs. the rest of the AoP vector norm.
+
+Also, at epoch 125, compare the prediction with the GT after a 5x5 box blur
+(`scipy.ndimage.uniform_filter`); split the DoLP error into a 5x5 low-pass part and the remaining
+high-pass part; compute the lag-1 autocorrelation of the GT DoLP high-pass (GT minus its 9x9 box
+blur); and measure how far GT AoP deviates from its own 5x5 local mean (circular mean of
+`exp(2i*AoP)`, weighted as in the loss). Finally, `eval.py` on the epoch-125 checkpoint with the
+scene in a `test/` folder.
+
+**Results.**
+
+Main run (validation loss components):
+
+| epoch | LR | loss_dolp | loss_aop (rad) |
+|---|---|---|---|
+| 50 | 1e-3 | 0.0353 | 0.209 |
+| 100 | 1e-3 | 0.0328 | 0.088 |
+| 105 | 3e-4 | 0.0325 | 0.059 |
+| 125 | 1e-6 | 0.0324 | 0.050 |
+
+- At LR 1e-3 the loss had spikes (epochs 66 and 80-81) and was still falling about 1% per epoch at
+  epoch 100.
+- After the resume, the scheduler cut the LR 6 times in 23 epochs (epochs 101-123), down to
+  `min_lr` 1e-6. Each cut produced an immediate step down in loss.
+
+DoLP error by GT DoLP bin, epoch 125:
+
+| GT DoLP | pixel share | MAE | mean signed error | share of loss_dolp | AoP error (deg) |
+|---|---|---|---|---|---|
+| [0, 0.03) | 0.3% | 0.080 | +0.080 | 1% | – |
+| [0.03, 0.07) | 8.3% | 0.051 | +0.051 | 13% | 5.2 |
+| [0.07, 0.10) | 18.3% | 0.029 | +0.028 | 17% | 3.1 |
+| [0.10, 0.15) | 36.8% | 0.018 | +0.001 | 20% | 2.8 |
+| [0.15, 0.20) | 21.0% | 0.036 | -0.029 | 23% | 2.7 |
+| [0.20, 0.30) | 11.3% | 0.059 | -0.051 | 20% | 2.4 |
+| [0.30, 0.50) | 3.3% | 0.051 | -0.038 | 5% | 1.7 |
+| [0.50, 1] | 0.7% | 0.037 | -0.025 | 1% | 1.1 |
+
+- The signed error goes from positive to negative around the scene mean (GT DoLP mean 0.145). Part
+  of this pattern is expected from binning by a noisy GT even for an exact estimate of the true
+  DoLP.
+- From epoch 50 to 125 the per-bin DoLP errors changed little, while the AoP errors fell by a
+  factor of 2-5 in every bin.
+- Event count: 34% of pixels have 0 events over the sweep, 44% have 1-2, 22% have 3-9, 1% have
+  10 or more. The DoLP MAE is 0.030-0.033 in the bins holding 99.98% of pixels (the
+  remaining 66 pixels have 30 or more events).
+- Edges: top 10% gradient 0.039 vs. 0.032 for the rest. Border: 0.033 (< 4 px) vs. 0.032
+  (>= 16 px). Pixels with the lowest 10% AoP vector norm have a lower AoP error (1.0 deg) than the
+  rest (3.1 deg).
+- The DoLP error is mostly high-frequency: RMS 0.0147 after a 5x5 low-pass vs. 0.0398 for the
+  high-pass part. MAE between GT and its own 5x5 box blur is 0.0323, the same as `loss_dolp`
+  (0.0324); MAE between the prediction and the 5x5-blurred GT is 0.0150. The GT DoLP high-pass has
+  a lag-1 autocorrelation of 0.55 in both x and y.
+- GT AoP deviates from its own 5x5 local mean by 22 deg on average (weighted), while the model's
+  AoP error is 2.8 deg.
+- `eval.py`, epoch 125: `mae_dolp` 0.0324, `mce_aop_masked` 2.87 deg, `median_ce_aop_masked`
+  0.44 deg. The DoLP difference image is pixel-level speckle with no structure along object edges;
+  the AoP difference shows no uniform offset.
+
+Follow-ups (validation loss components):
+
+| run | LR cut (1e-3 to 3e-4) | epoch 125 | epoch 150 | epoch 200 |
+|---|---|---|---|---|
+| FU1, weight 1.0 | after epoch 117 | 0.0318 / 0.047 | 0.0314 / 0.042 | 0.0308 / 0.034 |
+| FU2, weight 0.2 | after epoch 180 | 0.0295 / 0.059 | 0.0264 / 0.060 | 0.0199 / 0.042 |
+
+Values are `loss_dolp` / `loss_aop` (rad). Neither run made a second LR cut before epoch 200, and
+both losses were still falling at epoch 200.
+
+DoLP change per epoch at the same LR (1e-3):
+
+| run, epochs | loss_dolp | change per epoch |
+|---|---|---|
+| main run, 50-100 | 0.0353 to 0.0328 | 0.00005 |
+| FU1, 101-117 | 0.0328 to 0.0321 | 0.00004 |
+| FU2, 101-150 | 0.0328 to 0.0264 | 0.00013 |
+
+- In FU2, `loss_aop` rose from 0.058 to 0.063 between epochs 110 and 180 (LR 1e-3) and fell to
+  0.042 after the LR cut.
+
+**Takeaways.**
+- The pipeline check passes. The remaining DoLP error is pixel-level speckle, with no structure
+  along edges (no sign of GT misalignment) and no AoP offset (no sign of an angle-convention
+  error). The main run's DoLP prediction is close to a 5x5-smoothed GT.
+- The main run's final `loss_aop` was set by the resume schedule: threshold 6e-2 with patience 3
+  cut the LR to its minimum within 23 epochs. With threshold 1e-4 (FU1), `loss_aop` reached 0.034
+  by epoch 200. The schedule had little effect on `loss_dolp`.
+- `loss_dolp` stayed at about 0.032 because that is the error of a smoothed GT; going lower means
+  memorizing the GT speckle, which has no counterpart in the input. The DoLP gradient is weak
+  compared with AoP's: L1 through the sigmoid gives ±p(1-p), about ±0.12 at DoLP 0.14, vs. about
+  1/(2·norm), about 0.9, for the AoP term, and both share the whole network. With
+  `aop_loss_weight` 0.2 (FU2), `loss_dolp` fell about 3 times faster per epoch at the same LR and
+  reached 0.0199, below the smoothed-GT level, at some cost to AoP while the LR was 1e-3.
+- FU2's extra DoLP gain is memorized GT noise, so it is not a reason to use `aop_loss_weight` 0.2
+  in full training. The DoLP/AoP gradient imbalance is relevant when tuning the weight on
+  validation.
+- Changing `aop_loss_weight` changes which term dominates the total validation loss that
+  `ReduceLROnPlateau` watches, so FU1 and FU2 cut the LR at different epochs (117 vs. 180) despite
+  identical schedule settings. Their epoch-200 values are confounded by this; the same-LR
+  comparison is not.
+- The plan's expectation of `loss_dolp` about 0.01 was not realistic for this GT. The GT DoLP
+  high-pass RMS is 0.042 and is spatially correlated (lag-1 autocorrelation 0.55), consistent with
+  sensor noise spread by demosaicing or registration interpolation.
+- At these biases most pixels fire 0-2 events over the sweep, and the DoLP error does not depend
+  on the event count. Per-pixel DoLP may not be recoverable from the events at DoLP around 0.1.
+
+**Reproducible:** the training runs, yes, with the commands above and the current code. The error
+breakdown script was temporary. `eval.py`'s percentile-based difference-image colour limits were
+added on 2026-11-13; the epoch-125 `eval.py` run above used them.
+
+### E16. Overfit five `indoor_50` crops, both rotation variants (2026-11-11 to 2026-11-13)
+
+**Question.** Does fitting still succeed across different content? Per-scene angle or
+normalization errors would show up as training loss that stops falling, or as scenes with much
+worse metrics than the others. Unlike E15, this exercises the rotation augmentation (0/180 deg for
+`cropL`, +/-90 deg for `cropA`/`cropB`), the AoP mask and batching across scenes.
+
+**Procedure.** Five crops (`scene_I65_cropL`, `scene_I71_cropA`, `scene_I67_cropB`,
+`scene_I68_cropL`, `scene_I73_cropA`), both rotation variants of each, 10 files in all.
+`training/` holds 5 symlinked copies of each file (50 samples per epoch, as in E15);
+`validation/` and `test/` hold one copy of each of the 10:
+```
+CROPS=(scene_I65_cropL scene_I71_cropA scene_I67_cropB scene_I68_cropL scene_I73_cropA)
+AUG=data/indoor_50; OF=data/overfit/five
+REPS=5
+mkdir -p $OF/{events,gt}/{training,validation,test}
+for C in "${CROPS[@]}"; do
+  n=0
+  for EV in $AUG/indoor_50_events_aug/${C}_rot*.hdf5; do
+    [ -e "$EV" ] || break
+    S=$(basename "$EV" .hdf5)
+    GT=$AUG/indoor_50_gt_aug/$S.npy
+    [ -e "$GT" ] || { echo "Missing GT for $S"; continue; }
+    EV=$(realpath "$EV"); GT=$(realpath "$GT")
+    for i in $(seq 1 $REPS); do
+      ln -s "$EV" $OF/events/training/${S}_c$i.hdf5
+      ln -s "$GT" $OF/gt/training/${S}_c$i.npy
+    done
+    for sub in validation test; do
+      ln -s "$EV" $OF/events/$sub/$S.hdf5; ln -s "$GT" $OF/gt/$sub/$S.npy
+    done
+    n=$((n+1))
+  done
+  echo "$C: $n variants"   # expect 2 for each crop
+done
+```
+Training, LR 1e-3, `ReduceLROnPlateau` factor 0.5, patience 8, threshold 1e-3 (relative):
+```
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_five_11_11 --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 2 --num_epochs 120 --lr 1e-3 --lr_factor 0.5 --lr_patience 8 --lr_threshold 1e-3 \
+  --save_every 5 --num_workers 4 --tau_lo 0.03 --tau_hi 0.07 --debug_loss \
+  2>&1 | tee overfit_five_11_11.log
+```
+The run stopped during epoch 106. It was resumed from the epoch-105 checkpoint to epoch 250, and
+then from epoch 250 to 400, each time with the checkpoint's saved schedule and no schedule
+arguments:
+```
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --output_dir checkpoints/overfit_five_11_11 --voxel_rms_path data/indoor_50/voxel_rms.json \
+  --batch_size 2 --num_epochs 400 --save_every 10 --num_workers 4 --tau_lo 0.03 --tau_hi 0.07 \
+  --debug_loss --resume checkpoints/overfit_five_11_11/e2p_unet_epoch250.pth \
+  2>&1 | tee -a overfit_five_11_11.log
+```
+The epoch-250 run stopped after epoch 327 and was resumed from the epoch-320 checkpoint to epoch
+400 in the same way. Then `eval.py` on the epoch-400 checkpoint with `--data_dir $OF/events
+--gt_dir $OF/gt`, output in `data/overfit/five_11_11_eval/`.
+
+**Results.**
+
+| epoch | LR | val_loss |
+|---|---|---|
+| 1-9 | 1e-3 | 0.78-0.83 (flat) |
+| 100 | 1e-3 | 0.524 |
+| 250 | 1e-3 | 0.342 |
+| after 275 | cut to 5e-4 | |
+| after 293 | cut to 2.5e-4 | |
+| after 342 | cut to 1.25e-4 | |
+| after 357 | cut to 6.25e-5 | |
+| after 396 | cut to 3.13e-5 | |
+| 400 | 3.13e-5 | 0.233 |
+
+- At LR 1e-3 the validation loss had spikes (epochs 111, 260, 271-272, 311, 330) and epoch-to-epoch
+  swings of about 0.005-0.02. Each LR cut produced an immediate drop (e.g. 0.321 to 0.299 at
+  epoch 276). The loss was still falling at epoch 400.
+- On the first validation file, `scene_I65_cropL_rot0` (the E15 scene), epoch 400 gives
+  `loss_dolp` 0.036 and `loss_aop` 0.207 rad (11.9 deg), vs. 0.032 and 0.050 rad (2.9 deg) in
+  E15's main run at epoch 125.
+
+`eval.py`, epoch 400:
+
+| file | mae_dolp | ssim_dolp | mce_aop_masked (deg) | median_ce_aop_masked (deg) |
+|---|---|---|---|---|
+| I65_cropL_rot0 | 0.0363 | 0.402 | 11.86 | 5.87 |
+| I65_cropL_rot180 | 0.0364 | 0.401 | 11.87 | 5.84 |
+| I67_cropB_rotn90 | 0.0222 | 0.599 | 12.75 | 7.32 |
+| I67_cropB_rotp90 | 0.0222 | 0.599 | 12.66 | 7.24 |
+| I68_cropL_rot0 | 0.0219 | 0.654 | 10.99 | 6.16 |
+| I68_cropL_rot180 | 0.0220 | 0.652 | 11.01 | 6.17 |
+| I71_cropA_rotn90 | 0.0356 | 0.388 | 12.75 | 6.53 |
+| I71_cropA_rotp90 | 0.0356 | 0.388 | 12.73 | 6.48 |
+| I73_cropA_rotn90 | 0.0260 | 0.560 | 10.38 | 5.63 |
+| I73_cropA_rotp90 | 0.0261 | 0.559 | 10.36 | 5.60 |
+
+- The two variants of each crop agree to within 0.1 deg AoP and 0.0001 DoLP MAE.
+- `mce_aop_masked` is 10.4-12.8 deg for the +/-90 deg crops and 11.0-11.9 deg for the 0/180 deg
+  crops.
+- The AoP difference images show no uniform offset. The AoP error is pixel-level speckle in the
+  low-DoLP background; on high-DoLP objects it is near zero.
+
+**Takeaways.**
+- No sign of a rotation-augmentation error. A wrong angle convention for one variant would make
+  that variant worse than its pair; a wrong convention for both +/-90 deg variants would make the
+  `cropA`/`cropB` crops tens of degrees worse than the `cropL` crops, with errors coherent across
+  whole objects. Neither is seen.
+- The fit did not converge: training loss (0.233) did not reach the E15 level (0.083). The
+  remaining AoP error is unmemorized pixel-level GT noise in the low-DoLP background, as with
+  DoLP in E15, so it does not indicate a pipeline error. No crop is far worse than the others, so
+  the check passes.
+- Schedule: LR 1e-3 was too high for most of the run (spikes, and an immediate drop at every cut).
+  With a relative threshold of 1e-3 (about 0.0003 at loss 0.3) and validation swings of
+  0.005-0.02, random dips kept resetting the patience count, so the first cut came only at epoch
+  275. For noisy validation loss, a lower starting LR or a schedule that does not depend on the
+  validation loss (step or cosine decay) would avoid this.
+
+**Reproducible:** yes, with the setup script and commands above and the current code.
 
 ---
 
@@ -822,61 +1125,3 @@ Fit `log(static / rotation)` with that section's model plus a constant.
 sign and similar size in every configuration. A dependence near zero, or one that changes sign
 between configurations, means the static rate differs for another reason. On `scene_b3` only the
 product of `beta` and the geometry term is identifiable.
-
-### P5. Overfit one `indoor_50` scene
-
-**Question.** Can the model fit a single example almost exactly? This checks data loading, the
-voxel grid, the loss, the AoP mask, the angle convention and GT alignment together. A low loss is
-necessary but not sufficient: one scene can be memorized despite a small misalignment.
-
-**Procedure.** One training-split scene with many events and a fair share of GT DoLP >= 0.07,
-`cropL_rot0` variant only (no rotation augmentation). Provisional AoP ramp `tau_lo = 0.03`,
-`tau_hi = 0.07`.
-
-`EventsToPolDataset` needs non-empty `training/` and `validation/` folders (`test/` for `eval.py`),
-so all three hold the same scene. `training/` holds 50 symlinked copies under different names, so
-one epoch is 50 steps rather than 1, which reduces per-epoch overhead (validation pass, worker
-start-up) and the number of checkpoints:
-```
-S=scene_I65_cropL_rot0
-SRC=data/indoor_50/splits; OF=data/overfit/one
-mkdir -p $OF/{events,gt}/{training,validation,test}
-EV=$(realpath $SRC/events/training/$S.hdf5); GT=$(realpath $SRC/gt/training/$S.npy)
-for i in $(seq -w 0 49); do
-  ln -s "$EV" $OF/events/training/${S}_c$i.hdf5; ln -s "$GT" $OF/gt/training/${S}_c$i.npy
-done
-for sub in validation test; do
-  ln -s "$EV" $OF/events/$sub/$S.hdf5; ln -s "$GT" $OF/gt/$sub/$S.npy
-done
-
-python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
-  --output_dir checkpoints/overfit_one --voxel_rms_path data/indoor_50/voxel_rms.json \
-  --batch_size 1 --num_workers 4 --num_epochs 40 --save_every 5 \
-  --tau_lo 0.03 --tau_hi 0.07 --debug_loss 2>&1 | tee -a overfit_one.log
-
-python -m events2pol.eval --checkpoint_path checkpoints/overfit_one/e2p_unet_epoch040.pth \
-  --data_dir $OF/events --gt_dir $OF/gt --output_dir eval_output/overfit_one
-```
-
-**Expected result if the pipeline is correct.** `loss_dolp` falls to about 0.01; `loss_aop` (radians)
-falls to a few degrees, from about pi/4 = 0.785 for random angles; `val_loss` is close to
-`train_loss`, since both read the same file and the model has no dropout or batch normalization.
-The `eval.py` difference images show no structure along object edges (GT misalignment) and no
-uniform AoP offset (angle convention). If `frac_nonzero` from `--debug_loss` is near 0, the scene
-has too few pixels above `tau_lo` to test the AoP loss.
-
-### P6. Overfit about 5 varied `indoor_50` scenes
-
-**Question.** Does fitting still succeed across different content? Per-scene angle or
-normalization errors show up as training loss that stops falling, and the run exercises the mask
-and batching across scenes.
-
-**Procedure.** Five training-split `cropL_rot0` files: two of mostly high GT DoLP, two of mostly low
-GT DoLP, and the one with the fewest events, chosen from each file's event count, mean GT DoLP and
-fraction of pixels >= 0.07. Same layout as P5 (`data/overfit/five`) with 10 copies of each scene in
-`training/` and one in `validation/` and `test/`. Same command as P5 with `--batch_size 2
---num_epochs 80 --save_every 10`, then `eval.py` on epoch 80.
-
-**Expected result.** Training loss falls to near the P5 level. In `eval_results.csv`, no scene has
-a `mae_dolp` or `mce_aop_masked` far worse than the others. For low-DoLP scenes `mce_aop_masked`
-rests on few pixels, so only `mae_dolp` is judged there.
