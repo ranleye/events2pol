@@ -444,11 +444,12 @@ if __name__ == '__main__':
     parser.add_argument('--aop_loss_weight', type=float, default=1.0,
                         help='lambda_A: weight of the AoP loss term relative to DoLP. Tune on '
                              'validation.')
-    parser.add_argument('--tau_lo', type=float, default=0.03,
-                        help='GT DoLP below which the AoP loss weight is 0.')
-    parser.add_argument('--tau_hi', type=float, default=0.07,
+    parser.add_argument('--tau_lo', type=float, default=0.08,
+                        help='GT DoLP below which the AoP loss weight is 0. Default chosen from the '
+                             'GT noise measurement (E17 in docs/experiments.md).')
+    parser.add_argument('--tau_hi', type=float, default=0.12,
                         help='GT DoLP at/above which the AoP loss weight is 1 (linear ramp from '
-                             'tau_lo).')
+                             'tau_lo). Default chosen from E17.')
     parser.add_argument('--seed', type=int, default=0,
                         help='Seed for weight initialization and the training sampling order. The '
                              'order of epoch N depends only on seed + N, so it is the same after '

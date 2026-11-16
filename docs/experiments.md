@@ -931,9 +931,11 @@ DoLP change per epoch at the same LR (1e-3):
 - At these biases most pixels fire 0-2 events over the sweep, and the DoLP error does not depend
   on the event count. Per-pixel DoLP may not be recoverable from the events at DoLP around 0.1.
 
-**Reproducible:** the training runs, yes, with the commands above and the current code. The error
-breakdown script was temporary. `eval.py`'s percentile-based difference-image colour limits were
-added on 2026-11-13; the epoch-125 `eval.py` run above used them.
+**Reproducible:** the training runs, yes, with the commands above and the current code. These runs
+were made before `train.py` had `--seed`, so they were unseeded; a rerun now uses seed 0 by default
+and gives similar, not identical, numbers. The error breakdown script was temporary. `eval.py`'s
+percentile-based difference-image colour limits were added on 2026-11-13; the epoch-125 `eval.py`
+run above used them.
 
 ### E16. Overfit five `indoor_50` crops, both rotation variants (2026-11-11 to 2026-11-13)
 
@@ -1051,6 +1053,104 @@ The epoch-250 run stopped after epoch 327 and was resumed from the epoch-320 che
   validation loss (step or cosine decay) would avoid this.
 
 **Reproducible:** yes, with the setup script and commands above and the current code.
+These runs were made before `train.py` had `--seed`, so they were unseeded; a rerun now uses
+seed 0 by default and gives similar, not identical, numbers.
+
+### E17. Noise of the `indoor_50` ground truth (2026-11-16)
+
+**Question.** How much does the GT that `register.load_and_average_gt()` produces (25 raw mosaic
+frames averaged, then demosaiced) change from one capture to the next, as a function of DoLP and
+brightness? `aop_weight()` ramps the AoP loss from 0 at GT DoLP `tau_lo` to 1 at `tau_hi`
+(0.03 and 0.07 in E15/E16, not based on a noise measurement); this measures what those values
+mean and gives a basis for choosing new ones.
+
+**Data.** The 50 `data/indoor_50/indoor_50_gt/scene_I<N>.h5` files: `camera/frames` (25, 2048,
+2448, 1) uint16, integration time 25 us in every frame of every scene, 25 frames over 0.90 s
+(38 ms apart). Gain is not recorded. Raw values come in steps of 8 with a minimum of 16. Frames
+are treated as independent.
+
+**Procedure.** `check_gt_noise.py` (src_overview.md), run locally (Windows, `.venv`, no Metavision
+SDK), about 15 s per scene:
+```
+$env:PYTHONPATH="src"; .venv\Scripts\python.exe -m events2pol.check_gt_noise
+```
+Defaults: `--output-dir data/indoor_50/gt_noise`, `--floor-value 16`, `--bootstrap-pixels 200000`,
+`--n-bootstrap 200`, `--seed 0`. Before the full run, its demosaic, Stokes, DoLP and AoP steps were
+checked against `load_and_average_gt()` on scene_I65: maximum difference 0 for both DoLP and AoP.
+Theory behind the method: **Ground-truth noise (FLIR camera)** in
+[further_reading.md](further_reading.md).
+
+**Results.**
+
+*Noise model* (raw pixels with no frame at the floor):
+- `g` 6.17-7.70 DN per electron (median 6.74, coefficient of variation 0.05), `R` -43 to 111 DN^2
+  (median 36). The 50 binned variance-vs-mean curves lie on top of each other. `g` is lower and
+  `R` higher in the brighter scenes (scene_I67-I74), whose fits cover higher means.
+- Measured over model-predicted sigma of the averaged s1 and s2: 0.984-0.987 in every scene.
+- The variance falls below the line at raw means below about 70 DN and lies slightly below it
+  above about 300 DN.
+- Fraction of raw values at the floor: 0.13-0.45 per scene. Fraction of superpixels with at least
+  one sub-pixel at the floor in at least one frame: 0.38-0.93.
+- Pooled s0 (all superpixels, all scenes): 10th/25th/50th/75th/90th percentiles 42/52/93/170/282.
+
+*Noise of the GT against measured GT DoLP* (median over superpixels, all scenes; "share" is the
+share of GT superpixels with DoLP at or above the row's value):
+
+| GT DoLP | share >= | sigma_AoP analytic (deg) | sigma_AoP bootstrap (deg) | sigma_DoLP bootstrap |
+|---|---|---|---|---|
+| 0.03 | 92% | 34.7 | 33.7 | 0.032 |
+| 0.05 | 80% | 23.9 | 26.2 | 0.037 |
+| 0.07 | 67% | 19.2 | 21.7 | 0.043 |
+| 0.08 | 60% | 17.5 | 19.8 | 0.045 |
+| 0.10 | 48% | 16.4 | 16.9 | 0.048 |
+| 0.12 | 37% | 14.5 | 14.5 | 0.051 |
+| 0.15 | 24% | 12.4 | 11.6 | 0.054 |
+| 0.19 | 13% | 10.0 | 9.4 | 0.055 |
+| 0.25 | 5% | 7.8 | 7.1 | 0.057 |
+
+- Measured GT DoLP above which the median bootstrap sigma_AoP stays below 15/10/5/3 deg:
+  0.119/0.184/0.345/0.489 (analytic: 0.119/0.194/0.365/0.519).
+- sigma_AoP depends strongly on brightness at a given DoLP: at DoLP 0.1, about 25 deg for s0
+  below 64 and about 6 deg for s0 above 512.
+- The analytic sigma_DoLP is 20-50% above the bootstrap value (the model ignores the floor).
+  Analytic sigma_DoLP falls as about 1/sqrt(s0), from about 0.09 at s0 40 to 0.008 at s0 4000.
+
+*Monte Carlo* (true DoLP; with quantization and clamping, the case closer to the camera):
+
+| s0 (pooled percentile) | mean measured DoLP at true 0 | true DoLP for median AoP error < 15 / 10 / 5 deg |
+|---|---|---|
+| 42 (p10) | 0.070 | 0.115 / 0.177 / 0.347 |
+| 52 (p25) | 0.075 | 0.101 / 0.153 / 0.300 |
+| 93 (p50) | 0.068 | 0.074 / 0.112 / 0.222 |
+| 170 (p75) | 0.052 | 0.054 / 0.080 / 0.157 |
+| 282 (p90) | 0.040 | 0.041 / 0.062 / 0.123 |
+
+- Without quantization and clamping, the mean measured DoLP at true 0 is 0.114/0.099/0.072/
+  0.051/0.040, and the AoP thresholds are within 0.007 of the table.
+- With clamping, measured DoLP is too low at higher true DoLP in dark pixels: at true DoLP 0.5,
+  mean measured 0.31 at s0 42 and 0.37 at s0 52; at s0 93 and above, within 0.03.
+
+**Takeaways.**
+- The noise curves of all scenes coincide, consistent with the same gain in every scene (exposure
+  was the same). One pooled noise model describes the dataset.
+- With the earlier `tau_lo` 0.03 and `tau_hi` 0.07, pixels with GT AoP noise of about 22 deg got
+  full AoP weight, and pixels up to about 34 deg some weight.
+- Adopted as `train.py`'s defaults: `tau_lo` 0.08, `tau_hi` 0.12 (median GT AoP noise about 20 and
+  15 deg; 60% and 37% of superpixels at or above them).
+- E15's DoLP floor is GT noise. Its GT DoLP high-pass RMS (0.042) and 22 deg local AoP scatter in
+  the low-DoLP background match the bootstrap sigma_DoLP (0.043-0.055 for DoLP 0.07-0.2) and
+  sigma_AoP (about 20 deg at DoLP 0.07). E15 measured after registration resampling, which
+  lowers per-pixel noise somewhat.
+- Polarization bias: a truly unpolarized pixel reads 0.04-0.075 on average depending on
+  brightness (0.04-0.11 without the floor). At median brightness, GT DoLP below about 0.07 cannot
+  be told apart from 0.
+- A DoLP-only ramp gives 4 times the AoP noise in the darkest brightness band as in the brightest
+  at the same DoLP. A per-pixel inverse-variance weight would not; not implemented.
+- The floor at 16 affects most superpixels. If it is a clamp, GT DoLP of dark, strongly polarized
+  regions is too low. Clamp or black-level offset is unknown; ~25 lens-capped frames at the same
+  settings would show which.
+
+**Reproducible:** yes, with the command above (seeded). Output in `data/indoor_50/gt_noise/`.
 
 ---
 
@@ -1125,3 +1225,31 @@ Fit `log(static / rotation)` with that section's model plus a constant.
 sign and similar size in every configuration. A dependence near zero, or one that changes sign
 between configurations, means the static rate differs for another reason. On `scene_b3` only the
 product of `beta` and the geometry term is identifiable.
+
+### P5. First training run on the full `indoor_50` split
+
+**Question.** How well does UNet_v2 generalize when trained on the full seed-1 split (E13), as
+measured by validation loss and, for the chosen checkpoint, `eval.py` on `test/`?
+
+**Procedure.** `OF=data/indoor_50/splits`, with the same `train.py` command form as E15/E16
+(`--data_dir $OF/events --gt_dir $OF/gt --voxel_rms_path data/indoor_50/voxel_rms.json --tau_lo
+0.08 --tau_hi 0.12`, the defaults since E17) and an explicit `--seed`. The startup line should read `Training scenes: 288
+|  Val scenes: 56`; other counts mean the remote machine's symlinks do not match E13's split.
+Expected epoch time is about 6-7 minutes with 4 workers (344 files, about 4.5 s per sample per
+worker from E14). LR and schedule settings are not yet chosen. Points from E15/E16: LR 1e-3 was too
+high for most of both overfit runs; `ReduceLROnPlateau` with a small relative threshold was reset
+by noisy validation loss; and changing `--aop_loss_weight` changes which term dominates the
+validation loss the scheduler watches. Choose the checkpoint from the validation curve, then run
+`eval.py` once on `test/`.
+
+**Expected result.** Validation loss well above the overfit levels, since GT noise cannot be
+memorized across scenes. A `mae_dolp` near the smoothed-GT level of E15 (about 0.03) would mean
+the model recovers spatial DoLP structure but not per-pixel detail.
+
+### P6. Overfit one scene against blurred GT DoLP (optional)
+
+**Question.** Is E15's `loss_dolp` floor of about 0.032 caused by pixel-level GT noise? If so, the
+same overfit run against a 5x5 box-blurred GT DoLP should reach a `loss_dolp` far below 0.032.
+
+**Procedure.** As E15's main run, with the GT `.npy` replaced by a copy whose DoLP channel is
+`scipy.ndimage.uniform_filter(dolp, 5)` (AoP unchanged).

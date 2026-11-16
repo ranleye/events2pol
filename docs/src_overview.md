@@ -387,6 +387,45 @@ torch -- only h5py/numpy, plus `CROP_WINDOWS`/`ROTATION_VARIANTS`/`rotate_events
   - `median_interval_cv`: median, across the same instances, of the coefficient of variation of
     this pixel's inter-event interval (std / mean of consecutive event timestamp differences).
 
+### `events2pol/check_gt_noise.py` — Complete
+
+Estimates the temporal noise of `indoor_50`'s FLIR ground truth as `register.load_and_average_gt()`
+produces it (the 25 raw mosaic frames averaged, then demosaiced into DoLP and AoP), to choose
+`tau_lo`/`tau_hi` for `aop_weight()`. Frames are treated as independent. Needs only
+h5py/numpy/matplotlib. Results are E17 in [experiments.md](experiments.md); the theory is under
+**Ground-truth noise (FLIR camera)** in [further_reading.md](further_reading.md).
+
+- `demosaic()`, `stokes()`, `dolp_aop()`: the demosaic layout, Stokes, DoLP (clipped to [0, 1]) and
+  AoP ([0, pi)) steps of `load_and_average_gt()`, written to work on arrays with any leading shape.
+  On scene_I65 they reproduce `load_and_average_gt()`'s DoLP and AoP exactly.
+- `fit_noise_model()`: per raw pixel, mean and ddof=1 variance over the frames. Pixels with any
+  frame at or below `--floor-value` (default 16, the lowest raw value in the data) are excluded,
+  since the floor cuts off their noise. The rest are binned by mean (6 log bins per factor of 2,
+  bins with at least 1000 pixels kept) and `var = g * mean + R` is fitted by weighted least squares
+  over the bins.
+- `analytic_sigmas()`: per superpixel, sigma_DoLP and sigma_AoP of the averaged GT from the fitted
+  model (`(g*i + R) / n_frames` per sub-pixel), by first-order propagation with s0 noise ignored.
+  It does not include the floor, so it overstates the noise of pixels that reach it.
+- `bootstrap_sigmas()`: for `--bootstrap-pixels` random superpixels per scene (default 200,000),
+  `--n-bootstrap` (default 200) multinomial resamples of the frames, each averaged and converted
+  to DoLP and AoP; std of DoLP and circular std of AoP over resamples. Includes the floor's effect.
+- `monte_carlo()`: simulated captures with known true DoLP (0-0.5), AoP (4 values) and s0 (10th,
+  25th, 50th, 75th, 90th percentile of the pooled s0), with the median `g` and `R` over scenes, 2000
+  trials per point; run once without and once with quantization to steps of 8 and clamping at the
+  floor. Reports the mean measured DoLP minus true DoLP and the median and 90th percentile of the
+  absolute AoP error.
+- Model check, per scene: measured sigma of the averaged s1 and s2 (std of the per-frame values
+  divided by sqrt(n_frames)) over the model's prediction, median over superpixels with no
+  sub-pixel at the floor.
+- Everything is at native FLIR superpixel resolution (1024x1224), before registration resampling.
+- Outputs (`--output-dir`, default `data/indoor_50/gt_noise/`): `noise_model.csv` (per scene: `g`,
+  `R`, fit residual, fraction of raw values at the floor, fraction of superpixels with any
+  sub-pixel at the floor, mean and median s0, median analytic sigma_DoLP, the two model-check
+  ratios), `monte_carlo.csv`, `histograms.npz` (pooled histograms and bin edges, for re-plotting),
+  `var_vs_mean.png`, `sigma_vs_s0.png`, `sigma_aop_vs_dolp.png`, `monte_carlo.png`, and
+  `summary.txt` (pooled numbers and the DoLP above which the median AoP noise stays below 15, 10,
+  5, 3 and 2 degrees).
+
 ---
 
 ## Training data preparation (`indoor_50`)
@@ -563,6 +602,10 @@ Trains `UNet_v2`.
   nothing here auto-picks a "best" one).
 - `--save_every N` (default 1) saves a checkpoint every N epochs. The final epoch is always saved,
   whether or not `--num_epochs` is a multiple of N.
+- The AoP loss weight is a linear ramp in GT DoLP from 0 at `--tau_lo` (default 0.08) to 1 at
+  `--tau_hi` (default 0.12). The defaults come from the GT noise measurement (E17 in
+  [experiments.md](experiments.md)): the median AoP noise of the GT is about 20 deg at DoLP 0.08 and
+  about 15 deg at 0.12; 60% and 37% of GT pixels lie at or above them.
 - Learning rate is scheduled with `ReduceLROnPlateau` on validation loss: when `avg_val_loss` has
   not improved for `--lr_patience` epochs (default 5), lr is multiplied by `--lr_factor` (default
   0.3), down to `--min_lr` (default 1e-6). An epoch counts as an improvement only if val loss

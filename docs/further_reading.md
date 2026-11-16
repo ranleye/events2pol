@@ -140,10 +140,159 @@ can contaminate the noise floor at very high DoLP.
 the sensor, so its raw frames need demosaicing into 0, 45, 90 and 135 degree components before
 Stokes parameters can be computed.
 
-**Where:** `utils/FLIR_utils.py`, `register.py`.
+**Where:** `utils/FLIR_utils.py`, `register.py`, `check_gt_noise.py`.
 
 **Look up:** search terms: `division of focal plane polarimeter`,
 `polarization filter array demosaicing`, `micropolarizer array`.
+
+---
+
+## Ground-truth noise (FLIR camera)
+
+These concern `check_gt_noise.py` and E17 in `experiments.md`, which measure how much the
+ground truth from `register.load_and_average_gt()` would change on a re-capture, in order to
+choose `tau_lo`/`tau_hi`. That function averages 25 raw mosaic frames, then computes Stokes
+parameters, DoLP and AoP from the average. Unlike the rest of this file, these entries explain
+the theory, since `src_overview.md` describes only the code.
+
+### Averaging independent frames
+
+**Why it matters here:** the GT is an average of 25 frames. If the frames are independent and
+each pixel's value scatters with standard deviation `sigma` from frame to frame, the average
+scatters with `sigma / sqrt(25) = sigma / 5`. So the noise of the GT can be measured from the
+scatter within the 25 frames already captured; capturing the scene again is not needed. This
+holds exactly for quantities that are sums or differences of raw values: the averaged mosaic, and
+`s1 = i0 - i90` and `s2 = i45 - i135`, whose value from the averaged frame equals the average of
+the per-frame values. It does not hold directly for DoLP and AoP, which are nonlinear in the raw
+values (see the propagation entry below). Fixed errors that are the same in every frame, such as
+pixel-to-pixel gain differences, are invisible to this method.
+
+**Where:** `analytic_sigmas()` (the `/ n_frames` on each variance), the model check in `main()`.
+
+**Look up:** search terms: `standard error of the mean`, `variance of a sample mean`,
+`temporal noise vs fixed pattern noise`.
+
+### Shot noise, read noise and the photon transfer curve
+
+**Why it matters here:** a pixel's value in digital numbers (DN) is `g` times the number of
+electrons collected, plus an offset. The number of photoelectrons is Poisson-distributed, so its
+variance equals its mean ("shot noise"); converted to DN, the variance is `g` times the mean
+signal. The readout adds noise that does not depend on the signal ("read noise"). Together:
+`var = g * mean + R`. Plotting variance against mean over many pixels gives a straight line whose
+slope is the conversion gain `g` (DN per electron); this plot is the photon transfer curve. Since
+`g` depends on the camera's gain setting, scenes recorded at the same gain give the same line, which
+is how E17 checks the unrecorded gain. Two effects bend the curve:
+- Near the floor value (16), values that would fall below it are set to it, which removes part of
+  the noise. The fit therefore excludes pixels that reach the floor in any frame; that exclusion
+  also preferentially removes the noisier pixels at a given mean, so the curve still sags at the
+  low end.
+- Values come in steps of 8 DN. Rounding to a step `q` adds a variance of `q**2 / 12` (about 5
+  DN^2 here), absorbed into `R`.
+
+Because `R` is the intercept of a line fitted over a limited range of means, it correlates with `g`
+from scene to scene and can come out negative; it is a fit parameter, not a measured read noise.
+The fit weights each bin by the uncertainty of its average variance, which uses the result in
+**Degrees of freedom of a variance estimate** above.
+
+**Where:** `fit_noise_model()`, `var_vs_mean.png`.
+
+**Look up:** James R. Janesick, *Photon Transfer*. The EMVA 1288 standard (European Machine Vision
+Association) defines the same measurement for industrial cameras. Search terms:
+`photon transfer curve`, `conversion gain`, `shot noise read noise`, `quantization noise q^2/12`.
+
+### Carrying noise into Stokes parameters, DoLP and AoP
+
+**Why it matters here:** the four sub-pixels of a superpixel are independent, so
+`var(s1) = var(i0) + var(i90)` and `var(s2) = var(i45) + var(i135)`. DoLP and AoP are then read off
+the point `(s1, s2)`: DoLP is its distance from the origin divided by `s0`, and AoP is half its
+angle. Noise spreads that point into a small cloud of radius about `sigma_s`:
+- spread along the radius changes DoLP: `sigma_DoLP ~ sigma_s / s0`;
+- spread around the circle changes the angle by `sigma_s / distance`, so
+  `sigma_AoP ~ sigma_s / (2 * sqrt(s1**2 + s2**2)) = sigma_DoLP / (2 * DoLP)` radians.
+
+The second formula is why AoP is unreliable at low DoLP: the same cloud near the origin covers a
+wide range of angles. With shot noise, `sigma_s` grows as `sqrt(s0)`, so `sigma_DoLP` falls as
+`1 / sqrt(s0)`: at the same DoLP, darker pixels have noisier DoLP and AoP. This is why a threshold
+on DoLP alone cannot give the same AoP noise everywhere; a per-pixel weight such as `1 /
+sigma_AoP**2` ("inverse-variance weighting") would. These formulas are first-order: they assume
+the cloud is small compared with its distance from the origin, which fails at low DoLP, exactly
+where the thresholds sit. The bootstrap and the Monte Carlo below do not need that assumption.
+
+**Where:** `analytic_sigmas()`, `sigma_vs_s0.png`, the left panel of `sigma_aop_vs_dolp.png`.
+
+**Look up:** search terms: `propagation of uncertainty`, `delta method`,
+`error propagation degree of polarization`, `polarization angle uncertainty`,
+`inverse-variance weighting`.
+
+### Polarization bias
+
+**Why it matters here:** DoLP is a distance, so it cannot be negative. For a truly unpolarized
+pixel, noise moves `(s1, s2)` off the origin in a random direction, and every direction increases
+DoLP. If `s1` and `s2` each have Gaussian noise of standard deviation `sigma`, the distance follows
+a Rayleigh distribution with mean `sigma * sqrt(pi / 2)`, about `1.25 * sigma`. For a true DoLP
+`d > 0` the distance follows a Rice distribution, and its mean is roughly `sqrt(d**2 + 2 *
+sigma**2)` (in DoLP units): the bias is large when `d` is comparable to `sigma` and negligible when
+`d` is several times `sigma`. Averaging more frames shrinks `sigma` and so the bias; averaging
+DoLP values instead of the underlying Stokes values would not. This is why GT DoLP below about
+`2-3 * sigma_DoLP` cannot be told apart from an unpolarized pixel, and why such pixels' AoP is close
+to random. The same problem is long known in astronomical polarimetry.
+
+**Where:** the mean measured DoLP at true DoLP 0 in `monte_carlo.csv` and `summary.txt`.
+
+**Look up:** search terms: `polarization bias`, `Rice distribution`, `Rayleigh distribution`,
+`debiasing degree of polarization`, `polarization bias low signal-to-noise`.
+
+### The bootstrap
+
+**Why it matters here:** to see how a statistic would vary over repeated captures without making
+them, draw 25 frames from the 25 captured, with replacement (some repeat, some are left out), run
+the exact pipeline on that set, and repeat many times. The spread of the results estimates the
+spread over real re-captures. It needs no small-noise approximation and includes every step of
+the pipeline, including the floor, the clipping of DoLP to [0, 1] and the AoP wrap at pi. Each
+resample is stored as a vector of 25 frame weights (how many times each frame was drawn, divided by
+25), so the weighted average of the frames is that resample's averaged frame. It slightly
+underestimates the spread, by a factor of about `sqrt((n - 1) / n)` (0.98 for 25 frames). It is
+centred on the measured value, which is already biased at low DoLP, so it shows the noise around
+the GT, not the error of the GT.
+
+**Where:** `bootstrap_sigmas()`, the middle and right panels of `sigma_aop_vs_dolp.png`.
+
+**Look up:** Bradley Efron and Robert J. Tibshirani, *An Introduction to the Bootstrap*. Search
+terms: `nonparametric bootstrap`, `bootstrap standard error`, `resampling with replacement`.
+
+### Circular statistics for AoP
+
+**Why it matters here:** AoP is an angle defined modulo 180 degrees, so 1 and 179 degrees are 2
+degrees apart and an ordinary standard deviation of AoP values is wrong near the wrap. Doubling the
+angle maps the 180-degree range onto a full circle; each value becomes the unit vector
+`exp(2i * AoP)`. The length `R` of the mean of these vectors is 1 when all angles agree and near 0
+when they are spread uniformly. The circular standard deviation of the doubled angle is
+`sqrt(-2 * ln(R))`; halving it gives the AoP spread. The training loss's AoP term uses the same
+doubled-angle idea through its `(sin 2*AoP, cos 2*AoP)` target. AoP errors in the Monte Carlo are
+wrapped to [-90, 90) degrees for the same reason.
+
+**Where:** `bootstrap_sigmas()`, `monte_carlo()`.
+
+**Look up:** K. V. Mardia and P. E. Jupp, *Directional Statistics*. Search terms:
+`circular standard deviation`, `mean resultant length`, `axial data`, `doubled angle`.
+
+### Monte Carlo simulation, quantization and clipping
+
+**Why it matters here:** the bootstrap measures noise around the measured GT, but the question for
+`tau_lo`/`tau_hi` is how far the GT can be from the truth. A simulation answers it: choose a true
+DoLP, AoP and brightness, compute the four sub-pixel intensities `s0 / 2 * (1 + DoLP * cos 2(theta -
+AoP))`, add noise drawn from the fitted model, apply the camera's rounding and floor if wanted,
+average 25 such frames, run the pipeline, and repeat thousands of times. The result shows the
+measured DoLP's bias and the AoP error as a function of the true values. The floor matters most in
+dark pixels: when the dimmest sub-pixel's true value is below 16, it is recorded as 16, which
+shrinks the difference between sub-pixels and so lowers DoLP. This is clipping (in statistics,
+censoring). Whether it happens depends on whether 16 is a clamp on real signal or an offset added
+to all values (a black level); a capture with the lens covered shows which.
+
+**Where:** `monte_carlo()`, `monte_carlo.png`, `monte_carlo.csv`.
+
+**Look up:** search terms: `Monte Carlo error propagation`, `censored data`, `clipping bias`,
+`black level offset camera`, `dark frame`.
 
 ---
 
