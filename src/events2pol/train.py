@@ -2,6 +2,7 @@ import argparse
 import glob
 import json
 import os
+import random
 
 import h5py
 import numpy as np
@@ -211,6 +212,13 @@ def main(args):
         voxel_rms = json.load(f)['rms']
     print(f'Voxel RMS (from {args.voxel_rms_path}): {voxel_rms:.6g}')
 
+    # Seeded before the model is built, since weight initialization draws from the global torch RNG
+    # (torch.manual_seed also seeds every CUDA device).
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    print(f'Seed: {args.seed}')
+
     # Instantiate model and optimizer
     model = model_arch(num_bins=args.num_bins).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -268,9 +276,11 @@ def main(args):
         # voxel_rms/tau_lo/tau_hi/aop_loss_weight -- silently resuming under different values
         # would continue optimizing a different effective loss with no indication why metrics
         # suddenly shifted. Warn (don't error: a deliberate change, e.g. annealing tau, is valid).
+        # A different seed changes the sampling order from this epoch on, so it is warned about
+        # too.
         resumed_hparams = {
             'voxel_rms': voxel_rms, 'tau_lo': args.tau_lo, 'tau_hi': args.tau_hi,
-            'aop_loss_weight': args.aop_loss_weight,
+            'aop_loss_weight': args.aop_loss_weight, 'seed': args.seed,
         }
         for key, current_value in resumed_hparams.items():
             checkpoint_value = checkpoint.get(key)
@@ -289,14 +299,21 @@ def main(args):
         args.num_bins, sensor_size, voxel_rms=voxel_rms
     )
 
+    # The training loader takes its shuffle order (and its workers' base seed) from this generator
+    # instead of the global RNG. It is reseeded at the start of every epoch (see below).
+    train_generator = torch.Generator()
     train_loader = DataLoader(dataset=train_dataset, batch_size=args.batch_size,
-                               num_workers=args.num_workers, shuffle=True)
+                               num_workers=args.num_workers, shuffle=True,
+                               generator=train_generator)
     val_loader = DataLoader(dataset=val_dataset, batch_size=args.batch_size,
                              num_workers=args.num_workers, shuffle=False)
 
     print(f'Training scenes: {len(train_dataset)}  |  Val scenes: {len(val_dataset)}')
 
     for epoch in range(start_epoch, args.num_epochs + 1):
+        # The sampling order of an epoch depends only on (seed, epoch), so a resumed run gets the
+        # same order as an uninterrupted one without storing RNG state in the checkpoint.
+        train_generator.manual_seed(args.seed + epoch)
         model.train()
         epoch_loss = 0.0
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}/{args.num_epochs}', unit='batch')
@@ -369,6 +386,7 @@ def main(args):
                 'aop_loss_weight': args.aop_loss_weight,
                 'tau_lo': args.tau_lo,
                 'tau_hi': args.tau_hi,
+                'seed': args.seed,
             }, ckpt_path)
             print(f'Saved: {ckpt_path}')
 
@@ -431,6 +449,10 @@ if __name__ == '__main__':
     parser.add_argument('--tau_hi', type=float, default=0.07,
                         help='GT DoLP at/above which the AoP loss weight is 1 (linear ramp from '
                              'tau_lo).')
+    parser.add_argument('--seed', type=int, default=0,
+                        help='Seed for weight initialization and the training sampling order. The '
+                             'order of epoch N depends only on seed + N, so it is the same after '
+                             'a resume.')
     parser.add_argument('--debug_loss', action='store_true',
                         help='Print compute_loss() component breakdowns for the first batch of '
                              'every epoch (train and validation).')

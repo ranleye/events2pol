@@ -580,8 +580,15 @@ Trains `UNet_v2`.
   are kept. `--lr_factor` is checked to lie strictly between 0 and 1. A checkpoint without
   scheduler state (saved before scheduling was added) gets a fresh scheduler starting from its lr,
   built from the passed arguments or the defaults, with a warning. The resume printout shows the
-  effective schedule settings. A warning is also printed if `voxel_rms`, `tau_lo`, `tau_hi` or
-  `aop_loss_weight` differ from the checkpoint's recorded values.
+  effective schedule settings. A warning is also printed if `voxel_rms`, `tau_lo`, `tau_hi`,
+  `aop_loss_weight` or `seed` differ from the checkpoint's recorded values.
+- `--seed` (default 0) seeds Python's `random`, NumPy and torch (including CUDA) before the model
+  is built, which fixes weight initialization. The training `DataLoader` takes its shuffle order
+  from its own `torch.Generator`, reseeded with `seed + epoch` at the start of every epoch, so the
+  order of an epoch depends only on the seed and the epoch number and is the same after a resume.
+  The seed is saved in each checkpoint (`'seed'`). GPU kernels that are not deterministic (for
+  example the backward pass of the decoder's bilinear `F.interpolate`) are not controlled, so
+  two runs with the same seed are not bit-identical.
 ### `events2pol/eval.py` — Complete
 Evaluates a checkpoint against the test set (the `'test'` subset of `EventsToPolDataset`, the only
 script that reads it). Writes `eval_results.csv` (one row per scene) to `--output_dir` and one
