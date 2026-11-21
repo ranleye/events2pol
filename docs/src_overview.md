@@ -600,6 +600,13 @@ Trains `UNet_v2`.
   `eval.py` run on whichever checkpoint is chosen from the validation-loss curve (checkpoint
   selection itself is manual -- every epoch's checkpoint records its own `avg_val_loss`, and
   nothing here auto-picks a "best" one).
+- `compute_loss()` returns `(loss, loss_dolp, loss_aop)`; the two components are detached and
+  only logged. Each epoch prints, after the `Epoch N: train_loss=... val_loss=... lr=...` line, a
+  `components:` line with the epoch averages of `loss_dolp` and `loss_aop` (radians) over all
+  training and all validation batches. They are averaged per batch like the totals, so
+  `val_loss = val loss_dolp + aop_loss_weight * val loss_aop` exactly. Checkpoints store them as
+  `avg_loss_dolp`, `avg_loss_aop`, `avg_val_loss_dolp`, `avg_val_loss_aop`. `--debug_loss` still
+  prints the components of the first training and first validation batch only.
 - `--save_every N` (default 1) saves a checkpoint every N epochs. The final epoch is always saved,
   whether or not `--num_epochs` is a multiple of N.
 - The AoP loss weight is a linear ramp in GT DoLP from 0 at `--tau_lo` (default 0.08) to 1 at

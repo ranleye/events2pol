@@ -159,6 +159,9 @@ def compute_loss(pred, target, aop_loss_weight, tau_lo, tau_hi, debug=False):
     pixel above the ramp don't contribute a spurious term.
 
     Combined: loss_dolp + aop_loss_weight * loss_aop.
+
+    Returns (loss, loss_dolp, loss_aop). Only loss carries gradients; the two components are
+    detached and returned for logging.
     """
     eps = 1e-8
 
@@ -191,7 +194,7 @@ def compute_loss(pred, target, aop_loss_weight, tau_lo, tau_hi, debug=False):
         print(f"  pred AoP-vector norm (pre-normalize): mean={norm.mean().item():.5f}  min={norm.min().item():.5f}")
         print(f"  circular_error(rad): mean={circular_error.mean().item():.5f}")
 
-    return loss
+    return loss, loss_dolp.detach(), loss_aop.detach()
 
 # ---------------------------------------------------------------------------
 # Main
@@ -316,6 +319,8 @@ def main(args):
         train_generator.manual_seed(args.seed + epoch)
         model.train()
         epoch_loss = 0.0
+        epoch_dolp = 0.0
+        epoch_aop = 0.0
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}/{args.num_epochs}', unit='batch')
 
         count = 0
@@ -328,7 +333,7 @@ def main(args):
 
             pred = model(voxel.to(device))  # (B, 3, H, W)
 
-            loss = compute_loss(
+            loss, loss_dolp, loss_aop = compute_loss(
                 pred, gt, args.aop_loss_weight, args.tau_lo, args.tau_hi,
                 debug=(args.debug_loss and count == 0),
             )
@@ -338,13 +343,19 @@ def main(args):
             optimizer.step()
 
             epoch_loss += loss.item()
+            epoch_dolp += loss_dolp.item()
+            epoch_aop += loss_aop.item()
             pbar.set_postfix(loss=f'{loss.item():.5f}')
 
         avg_loss = epoch_loss / len(train_loader)
+        avg_loss_dolp = epoch_dolp / len(train_loader)
+        avg_loss_aop = epoch_aop / len(train_loader)
 
         # --- Validation loop ---
         model.eval()
         val_loss_total = 0.0
+        val_dolp_total = 0.0
+        val_aop_total = 0.0
 
         with torch.no_grad():
             for val_count, batch in enumerate(val_loader):
@@ -353,12 +364,17 @@ def main(args):
 
                 pred = model(voxel.to(device))
 
-                val_loss_total += compute_loss(
+                loss, loss_dolp, loss_aop = compute_loss(
                     pred, gt, args.aop_loss_weight, args.tau_lo, args.tau_hi,
                     debug=(args.debug_loss and val_count == 0),
-                ).item()
+                )
+                val_loss_total += loss.item()
+                val_dolp_total += loss_dolp.item()
+                val_aop_total += loss_aop.item()
 
         avg_val_loss = val_loss_total / len(val_loader)
+        avg_val_loss_dolp = val_dolp_total / len(val_loader)
+        avg_val_loss_aop = val_aop_total / len(val_loader)
 
         # lr used for this epoch, read before the scheduler may lower it for the next one.
         epoch_lr = optimizer.param_groups[0]['lr']
@@ -367,6 +383,8 @@ def main(args):
 
         print(f'Epoch {epoch}: train_loss={avg_loss:.5f}  val_loss={avg_val_loss:.5f}  '
               f'lr={epoch_lr:.3g}')
+        print(f'  components: train loss_dolp={avg_loss_dolp:.5f} loss_aop={avg_loss_aop:.5f}  |  '
+              f'val loss_dolp={avg_val_loss_dolp:.5f} loss_aop={avg_val_loss_aop:.5f}')
         if next_lr < epoch_lr:
             print(f'  Val loss plateaued: lr reduced {epoch_lr:.3g} -> {next_lr:.3g}')
 
@@ -381,6 +399,10 @@ def main(args):
                 'lr': epoch_lr,
                 'avg_loss': avg_loss,
                 'avg_val_loss': avg_val_loss,
+                'avg_loss_dolp': avg_loss_dolp,
+                'avg_loss_aop': avg_loss_aop,
+                'avg_val_loss_dolp': avg_val_loss_dolp,
+                'avg_val_loss_aop': avg_val_loss_aop,
                 'voxel_rms_path': args.voxel_rms_path,
                 'voxel_rms': voxel_rms,
                 'aop_loss_weight': args.aop_loss_weight,
