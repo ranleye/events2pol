@@ -1152,6 +1152,92 @@ share of GT superpixels with DoLP at or above the row's value):
 
 **Reproducible:** yes, with the command above (seeded). Output in `data/indoor_50/gt_noise/`.
 
+### E18. Screening runs on the full `indoor_50` split: LR schedule and AoP loss weight (2026-11-17 to 2026-11-21)
+
+**Question.** On the full seed-1 split (E13), starting at LR 5e-4: which `ReduceLROnPlateau`
+settings keep validation-loss noise from resetting the patience count, how low does the
+validation loss go, and do a longer patience or `--aop_loss_weight` 0.6 change the result?
+
+**Procedure.** Remote machine, `OF=data/indoor_50/splits`, `train.py` defaults for everything not
+listed (batch size 2, 4 workers, `tau_lo` 0.08, `tau_hi` 0.12, seed 0):
+```
+python -m events2pol.train --data_dir $OF/events --gt_dir $OF/gt \
+  --voxel_rms_path data/indoor_50/voxel_rms.json --output_dir checkpoints/<run> --debug_loss \
+  <settings below> [--resume checkpoints/<run>/e2p_unet_epochNNN.pth] 2>&1 | tee -a <run>.log
+```
+The initial LR of 5e-4 was chosen from earlier short runs at other learning rates, which are not
+recorded. Epochs 1-10 of every run had no LR reduction.
+- `screen_lr_5En4`: `--lr 5e-4`, epochs 1-10. Resumed from epoch 10 to 20 with `--lr_factor 0.5
+  --lr_patience 20 --lr_threshold 1e-5` (no reduction possible in that span). Resumed from epoch
+  20 to 50 with `--lr_factor 0.5 --lr_patience 5 --lr_threshold 5e-3` (relative).
+- `screen_lr_5En4_FU1`: from `screen_lr_5En4`'s epoch-20 checkpoint, `--lr_factor 0.5
+  --lr_patience 8 --lr_threshold 5e-3`; stopped after epoch 91.
+- `screen_aop_0p6`: `--aop_loss_weight 0.6 --lr 5e-4`, epochs 1-10. Resumed from epoch 10 to 20
+  with `--lr_factor 0.5 --lr_patience 6 --lr_threshold 5e-3`. Epoch 11 was run twice from the
+  same checkpoint (the run was restarted).
+
+Threshold choice (temporary scripts): over epochs 10-20 of `screen_lr_5En4`, validation loss fell
+0.0027 per epoch (0.42%) with a scatter of 0.0033 (0.50%) around a linear trend. The scheduler's
+rule applied to a simulated loss with independent 0.5% noise (4000 runs per setting) gave:
+
+| threshold / patience | epochs to first cut on a flat loss: median [10th-90th pct.] | cut within 20 epochs at a true decrease of 0.42 / 0.2 / 0.1% per epoch |
+|---|---|---|
+| 5e-3 / 5 | 8 [7-12] | 0% / 52% / 96% |
+| 5e-3 / 8 | 11 [10-17] | 0% / 4% / 54% |
+| 1e-2 / 5 | 7 [7-10] | 6% / 93% / 100% |
+| 2e-3 / 8 | 13 [10-20] | 0% / 1% / 25% |
+
+**Results.**
+
+Validation loss per LR stage, from epoch 21 (stage length in epochs, mean, minimum):
+
+| LR | patience 5 | patience 8 |
+|---|---|---|
+| 5e-4 | 9, 0.6233, 0.6201 | 12, 0.6238, 0.6204 |
+| 2.5e-4 | 6, 0.6194, 0.6181 | 10, 0.6179, 0.6161 |
+| 1.25e-4 | 6, 0.6180, 0.6175 | 12, 0.6172, 0.6156 |
+| 6.25e-5 | 6, 0.6183, 0.6180 | 9, 0.6183, 0.6176 |
+| 3.13e-5 | 3 (run ended), 0.6190, 0.6187 | 9, 0.6194, 0.6186 |
+| 1.56e-5 | - | 9, 0.6202, 0.6199 |
+| 7.81e-6 | - | 9, 0.6206, 0.6204 |
+
+- Lowest validation loss: 0.6175 at epoch 36 (patience 5), 0.6156 at epoch 45 (patience 8). After
+  it, validation loss rose while training loss kept falling: 0.6193 at epoch 50 (patience 5);
+  0.6209 at epoch 91 with training loss 0.556 to 0.545 (patience 8).
+- First cut after epoch 29 (patience 5) and 32 (patience 8).
+- Epoch-to-epoch scatter of validation loss (patience 5 run): about 0.0027 at 5e-4, 0.0011 at
+  2.5e-4, 0.0002 at 6.25e-5.
+- Same checkpoint, same LR and sampling order, separate runs: 0.6237 vs. 0.6269 at epoch 21
+  (`screen_lr_5En4` vs. FU1); 0.40254 vs. 0.40243 at the repeated epoch 11 of `screen_aop_0p6`.
+- `screen_aop_0p6` vs. `screen_lr_5En4` at epoch 20: `val_loss` 0.3959 vs. 0.6303, not comparable
+  since `val_loss = loss_dolp + aop_loss_weight * loss_aop`. If both runs had the same component
+  averages, these two values give `loss_aop` about 0.586 rad and `loss_dolp` about 0.044. The
+  `--debug_loss` components of the first validation batch (the same 2 of 56 files every epoch):
+  `loss_dolp` 0.0485 / 0.0475 and `loss_aop` 0.567 / 0.561 rad at epoch 20 (weight 0.6 / 1.0); the
+  same batch's `loss_aop` varies by about 0.05 between epochs within a run. The weight-0.6 run's
+  validation loss started falling at epoch 3, one epoch earlier than at weight 1.0.
+
+**Takeaways.**
+- Adopted: `--lr 5e-4 --lr_factor 0.5 --lr_patience 5 --lr_threshold 5e-3`. Patience 8 reached a
+  0.0019 lower minimum, with 22 instead of 12 epochs at 2.5e-4 and 1.25e-4; stage means differ by
+  at most 0.0015. Separate runs from the same checkpoint differed by up to 0.0032, so with one run
+  each the gain is not distinguishable from run-to-run variation, and it took about 40 more
+  epochs.
+- Validation loss bottoms out at about 0.616-0.618 at LR 2.5e-4 to 1.25e-4; epochs below about
+  6e-5 only raised it. A `--min_lr` of about 5e-5, or stopping by hand, avoids them. The checkpoint
+  has to be chosen from the validation curve.
+- After the first cut the validation scatter is below the threshold, so stages end close to
+  patience + 1 epochs (exactly 6 at patience 5; 9-12 at patience 8).
+- The AoP-weight comparison is inconclusive: `--debug_loss` shows one batch only, and `val_loss` is
+  not comparable across weights. `train.py` now prints and stores epoch-averaged components
+  (src_overview.md, `train.py`); P7 below uses them. A large effect is not expected: `loss_dolp`
+  (about 0.044-0.048) is close to the L1 that GT noise alone gives (about 0.8 x sigma_DoLP, about
+  0.035-0.04 from E17).
+
+**Reproducible:** the training runs, with the settings above (seeded; GPU nondeterminism gives
+similar, not identical, numbers). The trend and noise estimate and the scheduler simulation used
+temporary scripts.
+
 ---
 
 ## Planned
@@ -1236,11 +1322,9 @@ measured by validation loss and, for the chosen checkpoint, `eval.py` on `test/`
 0.08 --tau_hi 0.12`, the defaults since E17) and an explicit `--seed`. The startup line should read `Training scenes: 288
 |  Val scenes: 56`; other counts mean the remote machine's symlinks do not match E13's split.
 Expected epoch time is about 6-7 minutes with 4 workers (344 files, about 4.5 s per sample per
-worker from E14). LR and schedule settings are not yet chosen. Points from E15/E16: LR 1e-3 was too
-high for most of both overfit runs; `ReduceLROnPlateau` with a small relative threshold was reset
-by noisy validation loss; and changing `--aop_loss_weight` changes which term dominates the
-validation loss the scheduler watches. Choose the checkpoint from the validation curve, then run
-`eval.py` once on `test/`.
+worker from E14). Schedule from E18: `--lr 5e-4 --lr_factor 0.5 --lr_patience 5 --lr_threshold
+5e-3`, optionally `--min_lr` about 5e-5. `--aop_loss_weight` stays at 1.0 unless P7 shows a reason
+to change it. Choose the checkpoint from the validation curve, then run `eval.py` once on `test/`.
 
 **Expected result.** Validation loss well above the overfit levels, since GT noise cannot be
 memorized across scenes. A `mae_dolp` near the smoothed-GT level of E15 (about 0.03) would mean
@@ -1250,6 +1334,25 @@ the model recovers spatial DoLP structure but not per-pixel detail.
 
 **Question.** Is E15's `loss_dolp` floor of about 0.032 caused by pixel-level GT noise? If so, the
 same overfit run against a 5x5 box-blurred GT DoLP should reach a `loss_dolp` far below 0.032.
+E17 found GT DoLP noise of the same size as E15's floor, which answers this indirectly; P6 would
+confirm it directly.
 
 **Procedure.** As E15's main run, with the GT `.npy` replaced by a copy whose DoLP channel is
 `scipy.ndimage.uniform_filter(dolp, 5)` (AoP unchanged).
+
+### P7. Loss components at AoP loss weights 1.0 and 0.6
+
+**Question.** Does `--aop_loss_weight` 0.6 lower the epoch-averaged validation `loss_dolp` (or
+change `loss_aop`) compared with 1.0? E18 could not tell, since it had only single-batch
+components.
+
+**Procedure.** With the current `train.py` (which prints a `components:` line per epoch), resume
+`checkpoints/screen_lr_5En4/e2p_unet_epoch020.pth` with `--aop_loss_weight 1.0` and
+`checkpoints/screen_aop_0p6/e2p_unet_epoch020.pth` with `--aop_loss_weight 0.6`, each with
+`--num_epochs 21` and E18's other settings, and compare the validation `loss_dolp` and `loss_aop`
+of epoch 21. A separate `--output_dir` per resume keeps the epoch-21 checkpoints apart from the
+screening runs.
+
+**Expected result.** A lower weight is worth pursuing only if `loss_dolp` at 0.6 is clearly lower
+than at 1.0 and still well above about 0.04 (E17's GT-noise level). Differences of a few
+thousandths are within E18's run-to-run variation.

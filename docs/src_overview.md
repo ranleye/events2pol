@@ -552,7 +552,7 @@ files (no event/GT data duplicated on disk). Needs no Metavision SDK or torch.
   new seed doesn't leave stale symlinks from a previous split behind.
 - **Chosen split** (`--seed 1`, as of this writing): training 288 files, validation 56, test 56.
   `--seed 0`'s manifest/stats were kept alongside for comparison (`*_seed0.csv`/`*_seed0.png`
-  in `data/indoor_50/splits/`) -- see E12 in `experiments.md`.
+  in `data/indoor_50/splits/`) -- see E13 in `experiments.md`.
 
 ## Model, training, inference, evaluation
 
