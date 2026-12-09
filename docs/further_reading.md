@@ -12,7 +12,7 @@ Two conventions, worth keeping if this document is extended:
   and chapter numbers, are left out on purpose: a citation that appears exact but is wrong costs
   more time than a search term.
 - **Entries point at the code rather than re-explain it.** Each one names the functions and the
-  `src_overview.md` sections it concerns, and the explanation lives there. This keeps a single
+  sections of the `src_*.md` docs it concerns, and the explanation lives there. This keeps a single
   place to update when the code changes.
 
 ---
@@ -29,8 +29,8 @@ summation and then measures its fundamental DFT coefficient.
 the whitening weight in `noise_floor()`, and it is the reason the noise floor in the
 reconstructed waveform is not flat.
 
-**Where:** `noise_floor()`, and the **EVK4 Notes** and **Open challenges** sections of
-`src_overview.md`.
+**Where:** `noise_floor()`, and the **EVK4 Notes** section of `src_recording.md` and the
+**Open challenges** section of `src_bias.md`.
 
 **Look up:** Oppenheim and Schafer, *Discrete-Time Signal Processing*, the chapter on LTI systems
 and frequency response. Search terms: `accumulator transfer function`,
@@ -110,7 +110,7 @@ Because `c1` is complex, each complex degree of freedom contributes two real one
 uncertainty on `Q` is about `1 / sqrt(4 * dof)`. This is what `main()` prints alongside `Q`, so
 that small differences between bias configurations are not over-read.
 
-**Where:** `main()`, and the **Open challenges** section of `src_overview.md`.
+**Where:** `main()`, and the **Open challenges** section of `src_bias.md`.
 
 **Look up:** search terms: `sampling distribution of the sample variance`,
 `chi-squared distribution degrees of freedom`, `relative standard error of a standard deviation`.
@@ -129,7 +129,7 @@ the `beta(D)` relation planned for comparing `|c1|` with ground-truth DoLP and t
 can contaminate the noise floor at very high DoLP.
 
 **Where:** the whole analysis approach in `eval_bias_configs.py`; **Open challenges** in
-`src_overview.md`, and P3 in `experiments.md`.
+`src_bias.md`, and P3 in `exp_bias_and_sensor.md`.
 
 **Look up:** search terms: `Stokes parameters`, `Mueller matrix linear polarizer`,
 `degree of linear polarization`, `angle of polarization`.
@@ -149,11 +149,11 @@ Stokes parameters can be computed.
 
 ## Ground-truth noise (FLIR camera)
 
-These concern `check_gt_noise.py` and E17 in `experiments.md`, which measure how much the
+These concern `check_gt_noise.py` and E17 in `exp_gt_quality.md`, which measure how much the
 ground truth from `register.load_and_average_gt()` would change on a re-capture, in order to
 choose `tau_lo`/`tau_hi`. That function averages 25 raw mosaic frames, then computes Stokes
 parameters, DoLP and AoP from the average. Unlike the rest of this file, these entries explain
-the theory, since `src_overview.md` describes only the code.
+the theory, since the `src_*.md` docs describe only the code.
 
 ### Averaging independent frames
 
@@ -186,8 +186,8 @@ is how E17 checks the unrecorded gain. Two effects bend the curve:
   the noise. The fit therefore excludes pixels that reach the floor in any frame; that exclusion
   also preferentially removes the noisier pixels at a given mean, so the curve still sags at the
   low end.
-- Values come in steps of 8 DN. Rounding to a step `q` adds a variance of `q**2 / 12` (about 5
-  DN^2 here), absorbed into `R`.
+- Values come in steps of 16 DN (E20). Rounding to a step `q` adds a variance of `q**2 / 12` (about
+  21 DN^2 here), absorbed into `R`.
 
 Because `R` is the intercept of a line fitted over a limited range of means, it correlates with `g`
 from scene to scene and can come out negative; it is a fit parameter, not a measured read noise.
@@ -287,12 +287,208 @@ measured DoLP's bias and the AoP error as a function of the true values. The flo
 dark pixels: when the dimmest sub-pixel's true value is below 16, it is recorded as 16, which
 shrinks the difference between sub-pixels and so lowers DoLP. This is clipping (in statistics,
 censoring). Whether it happens depends on whether 16 is a clamp on real signal or an offset added
-to all values (a black level); a capture with the lens covered shows which.
+to all values (a black level). The next section covers how this was measured, and why a capture
+with the lens covered was not enough.
 
 **Where:** `monte_carlo()`, `monte_carlo.png`, `monte_carlo.csv`.
 
 **Look up:** search terms: `Monte Carlo error propagation`, `censored data`, `clipping bias`,
 `black level offset camera`, `dark frame`.
+
+---
+
+## Zero-light level of the FLIR camera
+
+These concern E20 in `exp_gt_quality.md`, which asks where the raw value of a pixel with no light
+(the zero-light level `b`) lies relative to the floor of 16, and so whether
+`register.load_and_average_gt()` should subtract an offset before computing Stokes parameters. The
+analysis used temporary scripts, so the entries point at E20's procedure steps instead of code.
+Like the previous section, they explain the theory.
+
+### Black level, clamping and censoring
+
+**Why it matters here:** a camera reports `x = b + signal + noise`, rounded to its output step
+and limited to a minimum value. `b` is set by the sensor's offset and the camera's black-level
+processing and need not be 0. An error in `b` changes `s0` but not `s1` or `s2` (see E20's
+question), so it scales GT DoLP, most strongly in dark pixels.
+
+The FLIR output step is 16 DN and its minimum is 16. Every value that would be below 24 DN is
+reported as 16, and the size of the shortfall is lost. In statistics this is censoring: the
+observation tells you only that the value is below a limit. Models for censored data treat such
+readings as "below 24" rather than as "equal to 16".
+
+**Where:** the level boundaries (`x < 24`, `24-40`, `40-56`, `>= 56`) in E20 steps 3-5.
+
+**Look up:** James Tobin, *Estimation of Relationships for Limited Dependent Variables*,
+Econometrica, 1958 (the censored-regression or "Tobit" model). Search terms: `censored data`,
+`left-censored normal`, `Tobit model`, `camera black level`, `optical black clamp`.
+
+### Why dark frames alone could not determine the zero level
+
+**Why it matters here:** with no light, most readings are 16 and a few are 32 or 48. What the data
+show is how often a pixel's noise carries it above 24 or 40 DN, which depends on both the offset
+and the width of the noise. A narrow noise distribution centred just below 24 and a wide one
+centred far below can produce the same share of readings above 24. Telling them apart needs the
+shape of the tail to be known. When two different parameter values give the same distribution of
+observations, the parameters are not identifiable from those data. In E20 the fitted offset moved
+from 3.5 to 12 DN when only the assumed noise shape changed, with neither shape fitting the data
+well. The exposure series avoids the problem by measuring well above the floor, where nothing is
+censored.
+
+**Where:** E20 steps 4 and 5, and the first takeaway.
+
+**Look up:** search terms: `statistical identifiability`, `censored data identifiability`,
+`location scale confounding censoring`.
+
+### Mixture models, EM and the nonparametric maximum likelihood estimate
+
+**Why it matters here:** each pixel has its own fixed offset `o`, so the dark data are a mixture:
+the distribution of readings over all pixels is a weighted sum of the distributions for each
+possible `o`. Instead of assuming that the offsets are Gaussian (E20 step 3, which did not fit),
+E20 step 4 lets the weights on a 1-DN grid of offsets take any values and finds the weights with
+the highest likelihood. This is the nonparametric maximum likelihood estimate (NPMLE) of a mixing
+distribution.
+
+The weights are found with the EM algorithm, which alternates two steps:
+- E step: for each pixel, the probability of each grid offset given its counts.
+- M step: the new weight of each offset is the average of those probabilities over all pixels.
+
+The likelihood never decreases from one iteration to the next. For a fixed noise model the problem
+is concave in the weights, so EM converges to the global maximum, but it can be slow. That is why
+the script stops on a likelihood tolerance and starts each fit from the previous one.
+
+Pixels with the same four counts have the same likelihood terms. The ~5 million pixels have only
+about 4,900 distinct count patterns, so the fit runs on patterns, each weighted by how many pixels
+share it.
+
+**Where:** E20 step 4.
+
+**Look up:** A. P. Dempster, N. M. Laird and D. B. Rubin, *Maximum Likelihood from Incomplete Data
+via the EM Algorithm*, Journal of the Royal Statistical Society, Series B, 1977. Nan Laird,
+*Nonparametric Maximum Likelihood Estimation of a Mixing Distribution*, Journal of the American
+Statistical Association, 1978. Search terms: `NPMLE mixing distribution`, `Kiefer-Wolfowitz
+estimator`, `finite mixture model EM`.
+
+### Profile likelihood
+
+**Why it matters here:** the model has a few noise parameters (scale, and `df` or the
+contamination fraction) and many offset weights. For each value of the noise parameters, the
+weights are fitted by EM, and the resulting best likelihood is recorded. The noise parameters with
+the highest recorded value are the overall fit. The curve of best likelihood against a parameter is
+its profile likelihood. Its width usually gives an uncertainty, but only when the model fits;
+in E20 it did not, so no uncertainty is quoted.
+
+**Where:** the scale and `df` scans in E20 steps 4 and 5.
+
+**Look up:** search terms: `profile likelihood`, `profile likelihood confidence interval`,
+`nuisance parameters`.
+
+### Heavy-tailed noise: Student-t and contaminated normal
+
+**Why it matters here:** the Gaussian fit predicted too few readings at 48, so two models with more
+probability far from the centre were tried.
+- The Student-t distribution has one extra parameter, the degrees of freedom `df`. Small `df` means
+  heavy tails, and `df` -> infinity gives the Gaussian. Its tail and its core are tied together:
+  to put more probability at 48 it must also change the shape near the centre, which is what
+  decides the split between 16 and 32.
+- The contaminated normal is a Gaussian core plus a small fraction `eps` drawn from a wider
+  Gaussian. Tail and core are set separately.
+
+Rare large excursions in single pixels are known in CMOS sensors, for example as random telegraph
+noise, where a pixel switches between two output levels.
+
+**Where:** E20 steps 4 and 5.
+
+**Look up:** search terms: `Student t distribution degrees of freedom`, `contaminated normal
+distribution`, `Tukey contaminated normal`, `random telegraph noise CMOS image sensor`.
+
+### Integer overflow from NumPy type promotion
+
+**Why it matters here:** to group pixels, the scripts encoded each pixel's counts as one integer,
+`n32 + 76 * n48 + 76**2 * n64`. The counts were stored as int16, whose largest value is 32767.
+In NumPy, a Python integer multiplied by an int16 array gives an int16 array, so `5776 * n64`
+wrapped around to negative values once `n64` >= 6. The decoded counts were then negative, and a
+negative count times the logarithm of a near-zero probability adds a large positive amount to the
+log-likelihood. The fit was thereby rewarded for thin tails. Casting each count to int64 before
+encoding fixed it. Two checks would have caught it: decoded counts must be >= 0, and two models that
+should be nearly the same (Student-t with `df` = 30 and the Gaussian) must give nearly the same
+likelihood.
+
+**Where:** E20 steps 3 and 4.
+
+**Look up:** search terms: `NumPy type promotion`, `NEP 50`, `numpy integer overflow silent`.
+
+### Measuring the zero level with an exposure series
+
+**Why it matters here:** under constant light a pixel's mean reading is `b + k * t`, where `t` is
+the exposure time and `k` the pixel's brightness. Fitting a line and reading off the value at
+`t = 0` gives `b` with no noise model, provided the readings are well above the floor. This is the
+standard linearity and offset measurement for industrial cameras.
+
+It relies on the true exposure being proportional to the set exposure. Sensors can integrate for a
+fixed amount longer or shorter than the set value, and global-shutter sensors also collect some
+light while the image is being read out. Both make the line's intercept `b + k * t0` instead of
+`b`. Drift of the light source between captures bends the line further. In E20 step 7 these effects
+were of the same size as `b`, and the residuals showed the response was not linear in `t` to the
+precision needed.
+
+**Where:** E20 steps 6 and 7.
+
+**Look up:** the EMVA 1288 standard (European Machine Vision Association), on linearity and on the
+dark signal. Search terms: `camera linearity measurement exposure series`, `exposure time offset
+CMOS`, `global shutter parasitic light sensitivity`.
+
+### The light-level-pair method
+
+**Why it matters here:** at one fixed exposure, compare each pixel under two light levels A and B.
+Every pixel receives a fixed share `s` of the light, so `v_A = b + s * I_A` and
+`v_B = b + s * I_B`. Eliminating `s` gives `v_A = b * (1 - r) + r * v_B` with `r = I_A / I_B`, the
+same for every pixel. Plotting `v_A` against `v_B` over many pixels with different `s` gives a
+straight line, whose slope is `r` and whose intercept gives `b`. The integrating sphere's falloff
+toward its port edge provides pixels over a wide range of `s`.
+
+Any extra signal proportional to the source's light at each pixel cancels, because it only rescales
+`s`. That covers an exposure-time offset, light collected during readout, and uniform glare from
+the sphere. What does not cancel is a signal that is the same for every pixel and the same for both
+light levels. It is indistinguishable from `b`. In E20 such a term grew with exposure time
+(about 0.2 DN per us), consistent with room light, so `b` was taken as the value of the estimate
+extrapolated to zero exposure. Using three light levels gives three pairs with different `r`,
+which test the model: an additive offset gives the same `b` from every pair, while a nonlinear
+response generally would not.
+
+Fitting a line through medians of `v_A` in bins of `v_B` reduces the effect of noise in `v_B`,
+which would otherwise flatten the fitted slope.
+
+**Where:** E20 step 8.
+
+**Look up:** search terms: `regression dilution`, `errors-in-variables`, `veiling glare`,
+`stray light camera calibration`, `integrating sphere uniform source`.
+
+### Drift correction by bracketing
+
+**Why it matters here:** the LED output fell by up to 0.56% during a series, which is about 18 DN
+at the brightest level, comparable to `b`. Repeating the first capture at the end measures the
+total drift. Assuming it is linear in time, each capture can be corrected by its time stamp.
+Capturing exposures in mixed order instead of increasing order keeps drift from looking like a
+trend with exposure time.
+
+**Where:** E20 steps 6 to 8.
+
+**Look up:** search terms: `bracketing calibration drift correction`, `instrument drift linear
+interpolation`, `randomized measurement order`.
+
+### Temperature dependence of the dark level
+
+**Why it matters here:** the 2026-12-04 dark frames, taken without warming up the camera, have
+far more readings above the floor than the 2026-12-07 darks taken after warm-up at the same
+exposure. A sensor's dark offset and dark noise can change with temperature, so the zero level that
+applies to the GT may depend on the camera's state during the GT captures. E20 does not determine
+whether this is the cause.
+
+**Where:** E20 takeaways.
+
+**Look up:** the EMVA 1288 standard, on temperature dependence of the dark signal. Search terms:
+`dark offset temperature dependence CMOS`, `camera warm-up black level drift`.
 
 ---
 
@@ -318,7 +514,7 @@ and Machine Intelligence, 2020. Search terms: `event camera contrast threshold`,
 value wraps about every 16.78 seconds and the wrap count exists only in the decoder's state. This
 is the cause of the clock mismatch that `convert_positions()` corrects.
 
-**Where:** `convert_positions()`, and the **EVK4 Notes** section of `src_overview.md`, which
+**Where:** `convert_positions()`, and the **EVK4 Notes** section of `src_recording.md`, which
 records what was measured directly rather than what the documentation states.
 
 **Look up:** Prophesee's Metavision SDK documentation, on the EVT3 event format and on
