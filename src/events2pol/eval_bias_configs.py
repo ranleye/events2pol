@@ -68,7 +68,7 @@ FLOOR_K_MIN = 4
 # of the median count of that polarity over all pixels of its set. On scene_b3 this lies in a wide
 # gap between normal and hot pixels for most OFF = -10 and -20 configurations, but at OFF = -30
 # some pixels fell between 10x and 20x and some masked pixels were only 20-30x, so there the value
-# does affect which pixels are masked. See hot_pixel_masks() and docs/src_overview.md, "Hot pixels".
+# does affect which pixels are masked. See hot_pixel_masks() and docs/src_recording.md, "Hot pixels".
 HOT_PIXEL_FACTOR = 20
 
 # A patch with more than this fraction of its pixels masked is dropped (all its samples NaN).
@@ -467,7 +467,7 @@ def raw_threshold_ratios(patch_metrics: dict) -> list:
           residual is zero by construction. It includes noise events, so it lies between the
           signal's ratio and the noise's ratio, but it cannot become negative or unbounded the
           way the noise-corrected estimate can when noise dominates. Reported alongside the
-          noise-corrected metrics; see docs/src_overview.md, "Threshold ratio and the static
+          noise-corrected metrics; see docs/src_bias.md, "Threshold ratio and the static
           noise reference".
     """
     histograms = patch_metrics["phase_histograms"]
@@ -1037,7 +1037,7 @@ def analyze_patch_set(set_metrics: list, k_min: int = FLOOR_K_MIN) -> dict:
         - Pooling across patches as well as rotations assumes the two are interchangeable sources
           of single-shot scatter. On the recording in data/orig_events/ the patch-to-patch and
           rotation-to-rotation scatter matched and showed no shared per-rotation term; see P1 in
-          docs/experiments.md for re-checking this on new data.
+          docs/exp_bias_and_sensor.md for re-checking this on new data.
         - Q normalizes each patch by its own coherent mean before pooling, so a patch whose AoP or
           brightness differs from the rest of the set does not contribute that difference as
           scatter. What it does require is that the patches have comparable relative scatter,

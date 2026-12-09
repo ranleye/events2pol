@@ -468,7 +468,7 @@ if __name__ == '__main__':
                              'validation.')
     parser.add_argument('--tau_lo', type=float, default=0.08,
                         help='GT DoLP below which the AoP loss weight is 0. Default chosen from the '
-                             'GT noise measurement (E17 in docs/experiments.md).')
+                             'GT noise measurement (E17 in docs/exp_gt_quality.md).')
     parser.add_argument('--tau_hi', type=float, default=0.12,
                         help='GT DoLP at/above which the AoP loss weight is 1 (linear ramp from '
                              'tau_lo). Default chosen from E17.')

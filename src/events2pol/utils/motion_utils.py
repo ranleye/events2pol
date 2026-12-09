@@ -1,8 +1,5 @@
 """
-Stepper-position -> LP-angle-in-degrees conversion, smoothing, and velocity estimation. Originally
-duplicated across temp_bias_sweep_sanity_check.py and check_recording_health.py (both since
-deleted); consolidated here. No current caller as of this cleanup -- kept as reusable capability
-for future sanity-checking/diagnostic scripts.
+Stepper-position -> LP-angle-in-degrees conversion, smoothing, and velocity estimation.
 """
 from pathlib import Path
 

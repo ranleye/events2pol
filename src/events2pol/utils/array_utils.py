@@ -1,4 +1,4 @@
-"""Generic numpy array helpers shared across bias-sweep evaluation and diagnostic scripts."""
+"""Generic numpy array helpers."""
 import numpy as np
 
 

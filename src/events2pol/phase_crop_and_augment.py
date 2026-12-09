@@ -132,7 +132,7 @@ from events2pol.register_sweep import SENSOR_HW
 
 # Native-sensor crop windows, (x0, y0, x1, y1), x1/y1 exclusive -- matches
 # eval_bias_configs.load_raw_events_in_boxes()'s box convention. Geometry confirmed with the
-# dataset owner (see docs/experiments.md and the project's plan history):
+# dataset owner (see E12 in docs/exp_dataset.md):
 #   - cropL, cropR: 640(W) x 480(H), tiling the full sensor width, centered vertically.
 #   - cropA, cropB: 480(W) x 640(H), each centered within its half of the sensor width, y-margin
 #     40 px top/bottom. Swapped aspect vs. cropL/cropR, since a 90 deg rotation (applied in the

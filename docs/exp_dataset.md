@@ -22,7 +22,8 @@ Index of all files: [experiments.md](experiments.md).
 **Question.** Does the FLIR capture have a frame-grab bug producing duplicate frames among the 25
 captured per scene?
 
-**Procedure.** `check_gt_duplicates.py` (src_overview.md) over all 50 scenes: hash each frame's
+**Procedure.** `check_gt_duplicates.py` (a temporary script used to check raw GT data for
+duplicate frames; not in the repository) over all 50 scenes: hash each frame's
 bytes, confirm any hash match with `np.array_equal`, and check `camera/timestamp` for
 duplicates/non-monotonicity. Verified against a deliberately planted duplicate (copied frame 0 into
 frame 5 of a throwaway copy of one `.h5`) before trusting a "zero found" result on the real data --
@@ -39,8 +40,9 @@ value, a clipping signal) about 2e-7 everywhere -- no saturation.
 
 **Takeaways.** The GT capture side of `indoor_50` has no detected frame-grab issues. Passes.
 
-**Reproducible:** yes, with the command above (paths updated to the post-E11 `data/indoor_50/`
-layout). Note this ran against the *original* 50 scenes, before E11's 24-scene swap -- it has not
+**Reproducible:** not directly: `check_gt_duplicates.py` is not in the repository, so the command
+above needs the script rewritten from the procedure first (paths in the command are for the
+post-E11 `data/indoor_50/` layout). Note this ran against the *original* 50 scenes, before E11's 24-scene swap -- it has not
 been rerun against the 24 replacement scenes (scene_I51-I74) or the final curated 50.
 
 ### E11. Registration quality assessment and dataset curation for `indoor_50` (2026-10-15 to 2026-10-22)
@@ -52,8 +54,8 @@ scenes need independent registrations rather than one shared mapping?
 **Procedure, in the order tried:**
 1. `check_registration.py` (src_dataset.md) over all 50 scenes, registering each scene's own
    event heatmap (full sensor, first period only) against its own GT **intensity**, denoised
-   heatmap, `--min-scale 0.6 --max-scale 0.85` (validated by hand: `show_registration_images.py`
-   on scene_I1 gave a heatmap/GT size ratio of 1.25-1.55 for a shared object, i.e. scale
+   heatmap, `--min-scale 0.6 --max-scale 0.85` (validated by hand: `show_registration_images.py`,
+   a temporary script not in the repository, on scene_I1 gave a heatmap/GT size ratio of 1.25-1.55 for a shared object, i.e. scale
    (GT px/sensor px) = 1/ratio = 0.645-0.80), default grid (5 heights x 16 positions).
 2. 7 of 50 scenes landed at the scale search boundary (`at_bound`): scenes I10, I12, I13, I14,
    I21, I37, I42. Visually confirmed via `<scene>_comparison.png`: several (e.g. I13) registered a
@@ -169,9 +171,10 @@ scenes need independent registrations rather than one shared mapping?
     untracked intensity+no-denoise sanity check run before step 7), plus the E10 GT-duplicate-check
     output (its underlying finding, zero duplicates, still holds for the kept scenes; the report
     artifact itself was not preserved at the new location). `check_registration.py`,
-    `check_gt_duplicates.py`, `check_recording_health.py`, `apply_shared_registration.py`, and
-    `show_registration_images.py` all had their default `--events-dir`/`--gt-dir`/`--output-dir`
-    updated to the new `data/indoor_50/...` paths.
+    `apply_shared_registration.py`, and the temporary scripts `check_gt_duplicates.py`,
+    `check_recording_health.py`, and `show_registration_images.py` (not in the repository) all had
+    their default `--events-dir`/`--gt-dir`/`--output-dir` updated to the new `data/indoor_50/...`
+    paths.
 
 **Result.** `indoor_50` is finalized at 50 usable scenes (26 from the original rig setup, scene
 numbers scattered through I1-I50; 24 from the reset setup, scene_I51-I74), with 24 scenes excluded
@@ -231,9 +234,10 @@ replacement scenes (step 11) made it unnecessary for reaching 50 usable scenes t
   dataset as a whole -- any future `indoor_50` collection batch needs its own steps 12-13 before
   trusting a search space carried over from a prior batch.
 
-**Reproducible:** `check_registration.py`, `apply_shared_registration.py`,
-`show_registration_images.py` commands as shown above, now against `data/indoor_50/indoor_50_events`
-/ `data/indoor_50/indoor_50_gt` (the scripts' updated defaults). The reference-scene selection
+**Reproducible:** `check_registration.py` and `apply_shared_registration.py` commands as shown
+above, now against `data/indoor_50/indoor_50_events` / `data/indoor_50/indoor_50_gt` (the scripts'
+updated defaults). `show_registration_images.py` was a temporary script and is not in the
+repository, so its steps need it rewritten first. The reference-scene selection
 (step 8), per-scene value extraction reruns (steps 8, 12), and bound derivation (steps 8, 13) used
 ad hoc Python/shell, not saved scripts; the exact fitted values are recorded in this entry and in
 `data/indoor_50/registration/scene_I<N>/registration_report.csv` for every one of the 74 collected

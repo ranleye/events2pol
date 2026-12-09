@@ -1,7 +1,7 @@
 """
-Shared recording utilities used by both record_sweep.py and sweep_bias_configs.py: angle-sweep
-recording (event capture + stage motion + position/timestamp logging), bias control, and saving
-the non-event recording outputs (positions.npy, ts_samples.npy, other_data.csv).
+Recording utilities: angle-sweep recording (event capture + stage motion + position/timestamp
+logging), bias control, and saving the non-event recording outputs (positions.npy, ts_samples.npy,
+other_data.csv).
 """
 from metavision_core.event_io.raw_reader import initiate_device
 from metavision_core.event_io import EventsIterator
@@ -264,9 +264,7 @@ def print_bias_trace_summary(bias_log_path, max_wait_s=3.0, poll_interval_s=0.2)
     line per register automatically at device-open time (showing the factory-default/power-on
     state) and again for each register touched by I_LL_Biases.set() (showing the read-back value
     that actually landed), as long as the caller has configured the native HAL logger to write to
-    bias_log_path via the MV_LOG_LEVEL=TRACE/MV_LOG_FILE env vars before opening the device -- no
-    current script does this (the setup previously lived in now-deleted temp_record.py); a caller
-    wiring this in again would need to reinstate it.
+    bias_log_path via the MV_LOG_LEVEL=TRACE/MV_LOG_FILE env vars before opening the device.
 
     Bias-set commands appear to be processed over USB via a background thread -- I_LL_Biases.set()
     returns once the command is queued, not once the hardware round-trip (and its trace line) has

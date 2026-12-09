@@ -4,7 +4,7 @@ rig-mount group a scene belongs to, and materializes the subset-directory layout
 (train.py) expects via symlinks to the existing augmented files -- no event/GT
 data is duplicated on disk.
 
-Group A/B (docs/experiments.md E11): Group A is scene index <= 50, the closer-distance rig
+Group A/B (E11 in docs/exp_dataset.md): Group A is scene index <= 50, the closer-distance rig
 (26 scenes, more parallax expected); Group B is scene index >= 51, the farther, reset rig
 (24 scenes). The split is stratified by group so each of train/validation/test sees a comparable
 A/B mix, per the dataset owner's confirmed allocation: 18A+18B train, 4A+3B validation,

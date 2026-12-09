@@ -23,8 +23,7 @@ def mae(img1, img2):
 def aop_weight(gt_dolp, tau_lo, tau_hi):
     """
     Linear ramp in GT DoLP: 0 below tau_lo, rising to 1 at/above tau_hi. The numpy counterpart of
-    train.py's compute_loss() AoP-loss weighting, so eval.py's masked AoP metrics use exactly the
-    same weighting as the training loss.
+    train.py's compute_loss() AoP-loss weighting.
     """
     return np.clip((gt_dolp - tau_lo) / (tau_hi - tau_lo), 0.0, 1.0)
 

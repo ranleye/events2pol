@@ -63,8 +63,6 @@ Experiments are indexed in [experiments.md](experiments.md).
   temporal kernel.
 - `events2pol/split_indoor50_scenes.py` — Complete. Splits the 50 kept scenes into
   training/validation/test, stratified by rig-mount group.
-- `events2pol/utils/table_utils.py` — Natural sort and table printing helpers; not imported by any
-  file in `src/`. No detail entry; status not assessed.
 
 ## [src_training.md](src_training.md)
 
@@ -80,8 +78,8 @@ Experiments are indexed in [experiments.md](experiments.md).
   loss from checkpoints in a hardcoded directory.
 - `events2pol/events2pol_unet/events_contrast_maximization/` — Complete. Vendored third-party
   contrast-maximization code (Stoffregen et al.).
-- `events2pol/compute_voxel_rms.py` — Computes the voxel-normalization constant `voxel_rms` over
-  the training split, with hot pixels masked. No detail entry; status not assessed.
+- `events2pol/compute_voxel_rms.py` — Complete. Computes the voxel-normalization constant
+  `voxel_rms` over the training split, with hot pixels masked.
 
 ---
 

@@ -1,4 +1,4 @@
-"""Generic image/array registration primitives shared across the registration pipeline."""
+"""Generic image/array registration primitives."""
 import numpy as np
 from skimage.transform import resize as sk_resize
 

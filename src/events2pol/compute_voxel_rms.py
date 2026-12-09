@@ -16,7 +16,7 @@ train.py.
 
 Method:
     - Loads data/indoor_50/hot_pixels.csv, keeps rows with confidence in {"high", "medium"}
-      (79 of 81 locations) -- see check_hot_pixels.py and docs/src_overview.md for how this file
+      (79 of 81 locations) -- see check_hot_pixels.py and docs/src_dataset.md for how this file
       was produced.
     - For each of the 8 (window, rotation) combinations in phase_crop_and_augment.py's
       ROTATION_VARIANTS (cropL/cropR x rot0/rot180, cropA/cropB x rotp90/rotn90), maps every kept

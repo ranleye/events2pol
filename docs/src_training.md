@@ -164,3 +164,32 @@ Vendored third-party contrast-maximization code (Stoffregen et al.).
     on a full recording.
 - `utils/objectives.py`, `utils/warps.py`, `utils/events_cmax.py`: contrast-maximization
   objective functions, warp models, and optimization drivers. Not used by this project.
+
+### `events2pol/compute_voxel_rms.py` — Complete
+Computes the voxel-normalization constant: the RMS over every element (bins x H x W, zeros
+included) of every voxel in the training subset, with hot pixels zeroed first so that they do not
+set the scale. `train.py` reads the result through its required `--voxel_rms_path`, divides the
+training and validation voxels by it, and stores it in the checkpoint, from which `eval.py` reads
+it for the test voxels. Validation and test data therefore do not affect the normalization.
+Needs torch, not the Metavision SDK.
+
+- `load_hot_pixels()` reads `--hot_pixels_csv` (default `data/indoor_50/hot_pixels.csv`, written by
+  `check_hot_pixels.py`) and keeps the rows whose `confidence` is in `--confidence_tiers` (default
+  `high` and `medium`).
+- `to_local_coords()` maps one sensor coordinate to its stored (x, y) in one (window, rotation)
+  training file, with the transform `phase_crop_and_augment.py`'s `augment_window()` applies:
+  subtract the window's `CROP_WINDOWS` offset, return `None` if the pixel is outside the window,
+  then apply `rotate_events_xy()` with that variant's `k`. `precompute_hot_pixel_locals()` does
+  this for all 8 (window, rotation) combinations in `ROTATION_VARIANTS` and stores the results as
+  index tensors.
+- `HotPixelMaskedDataset` subclasses `train.py`'s `EventsToPolDataset` with `voxel_rms` left at
+  `None`. For each sample it reads the window and rotation from the scene name
+  (`parse_window_rotation()`, e.g. `scene_I16_cropL_rot0`) and sets the voxel to 0 at that
+  variant's hot-pixel locations.
+- `main()` iterates the training subset in a DataLoader, accumulates `sum(voxel**2)` and the
+  element count in float64, and writes `rms = sqrt(sum_sq / count)` to `--output` (default
+  `data/indoor_50/voxel_rms.json`), together with the settings and counts used and the UTC time.
+- Hot pixels are masked only for this computation; the voxels `train.py` and `eval.py` give the
+  model are not masked.
+- `--num_bins` (default 180) must match `train.py`'s `--num_bins`. Default input directories:
+  `data/indoor_50/splits/events` and `data/indoor_50/splits/gt`.

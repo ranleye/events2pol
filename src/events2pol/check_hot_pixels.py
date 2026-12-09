@@ -2,8 +2,8 @@
 Checks indoor_50's training-split events for hot pixels -- the fixed-rate, OFF-polarity-only
 sensor defect `eval_bias_configs.py`'s `hot_pixel_masks()` masks per 8x8 patch in the bias-sweep
 pipeline, but applied here to a whole 640x480 frame, since `phase_crop_and_augment.py`/`train.py`'s
-training pipeline applies no such masking. See docs/src_overview.md's "Hot pixel check (training
-split)" section (under "Dataset quality checks (indoor_50)") for the investigation this formalizes.
+training pipeline applies no such masking. See this script's entry in docs/src_dataset.md (under
+"Dataset quality checks (indoor_50)") for the investigation this formalizes.
 
 Needs no Metavision SDK or torch: only h5py/numpy, plus `CROP_WINDOWS`/`ROTATION_VARIANTS`/
 `rotate_events_xy()` from `phase_crop_and_augment.py`, importable without the SDK (see that

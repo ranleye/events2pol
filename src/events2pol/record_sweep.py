@@ -20,7 +20,7 @@ from events2pol.utils.record_utils import (
 # Recordings are kept under the project's data directory, one subdirectory per recording.
 ORIG_EVENTS_ROOT = "data/orig_events"
 
-# Top-ranked configuration of the scene_b3 bias screening (E6 in docs/experiments.md).
+# Top-ranked configuration of the scene_b3 bias screening (E6 in docs/exp_bias_and_sensor.md).
 BIASES = {
     "bias_diff_off": -10,
     "bias_diff_on": -10,
