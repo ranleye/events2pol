@@ -17,10 +17,21 @@ downstream as DoLP, `sin(2*AoP)`, and `cos(2*AoP)`.
 - `EncoderBlockRes` / `DecoderBlockRes`: same, plus a 1x1 residual connection and optional
   `GroupNorm`.
 - `UNet_v1`: four residual encoder stages (96/192/384/768 channels), 1536-channel bottleneck.
-- `UNet_v2`: three residual encoder stages (64/128/256 channels), 512-channel bottleneck.
+- `UNet_v2`: three residual encoder stages (64/128/256 channels), 512-channel bottleneck at 1/8
+  resolution. 8.89 M parameters at `num_bins` 180.
+- `UNet_v3`: `UNet_v2` with a fourth residual encoder stage (64/128/256/512 channels) and a
+  matching decoder stage; 512-channel bottleneck at 1/16 resolution (30x40 for a 480x640 input).
+  The theoretical receptive field is about twice that of `UNet_v2`. 23.45 M parameters at
+  `num_bins` 180.
+- `MODEL_ARCHS`: dict from architecture name to class (`'UNet_v2'`, `'UNet_v3'`), used by
+  `train.py`'s `--model` and `eval.load_model()`.
 
 ### `events2pol/train.py` — Complete
-Trains `UNet_v2`.
+Trains the architecture chosen with `--model` (default `UNet_v2`).
+
+- `--model` takes a name from `MODEL_ARCHS`. Checkpoints store it as `'model'`. On `--resume`, a
+  `--model` that differs from the checkpoint's raises `ValueError`; a checkpoint without the key
+  is treated as `UNet_v2`.
 
 - `EventsToPolDataset` reads phase-tagged, flat V2E-schema `.hdf5` files (as written by
   `phase_crop_and_augment.py`'s `augment` subcommand) and converts events to voxel grids with
@@ -111,7 +122,9 @@ script that reads it). Writes `eval_results.csv` (one row per scene) to `--outpu
   uses the GT-masked pixels when `--mask` is on, all pixels otherwise. Each panel title states its
   scale (AoP in radians and degrees). If no pixel is selected or the percentile is 0, the limits
   fall back to +/-1 (DoLP) and +/-pi/2 (AoP).
-- `--device` takes a GPU index or `cpu`. `load_model()` is also used by `visualize_prediction.py`.
+- `--device` takes a GPU index or `cpu`. `load_model()` builds the class named by the
+  checkpoint's `'model'` key (`UNet_v2` if the key is missing) and is also used by
+  `visualize_prediction.py`.
 
 ### `events2pol/visualize_prediction.py` — Complete
 Runs a checkpoint on one events file and saves a 2x2 figure of GT vs. predicted DoLP (top row,

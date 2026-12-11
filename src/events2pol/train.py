@@ -12,7 +12,7 @@ from tqdm import tqdm
 from torch.utils.data import Dataset
 from torch.utils.data import DataLoader
 
-from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
+from events2pol.events2pol_unet.model.model import MODEL_ARCHS
 from events2pol.utils.phase_voxel import build_phase_voxel
 
 # Defaults for the ReduceLROnPlateau args. The argparse defaults are None so that, on resume, an
@@ -223,7 +223,8 @@ def main(args):
     print(f'Seed: {args.seed}')
 
     # Instantiate model and optimizer
-    model = model_arch(num_bins=args.num_bins).to(device)
+    model = MODEL_ARCHS[args.model](num_bins=args.num_bins).to(device)
+    print(f'Model: {args.model}')
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     # Multiplies lr by lr_factor when val loss has not improved for lr_patience epochs. Scheduler
     # args left unset (None) take their defaults here; on resume from a checkpoint with scheduler
@@ -245,6 +246,11 @@ def main(args):
 
     if args.resume:
         checkpoint = torch.load(args.resume, weights_only=True)
+        # Checkpoints without a 'model' key were all trained as UNet_v2.
+        checkpoint_model = checkpoint.get('model', 'UNet_v2')
+        if checkpoint_model != args.model:
+            raise ValueError(f'{args.resume} was trained with --model {checkpoint_model}, '
+                             f'but --model {args.model} was given.')
         model.load_state_dict(checkpoint['state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer'])
         # load_state_dict restores the checkpoint's lr, which is kept so the schedule continues.
@@ -393,6 +399,7 @@ def main(args):
             ckpt_path = os.path.join(args.output_dir, f'e2p_unet_epoch{epoch:03d}.pth')
             torch.save({
                 'epoch': epoch,
+                'model': args.model,
                 'state_dict': model.state_dict(),
                 'optimizer': optimizer.state_dict(),
                 'scheduler': scheduler.state_dict(),
@@ -423,6 +430,9 @@ if __name__ == '__main__':
                              '--data_dir)')
     parser.add_argument('--output_dir', default='checkpoints/',
                         help='Directory to save finetuned checkpoints')
+    parser.add_argument('--model', choices=list(MODEL_ARCHS), default='UNet_v2',
+                        help='Architecture from model.py\'s MODEL_ARCHS. Must match the checkpoint '
+                             'on --resume.')
     parser.add_argument('--num_epochs', type=int, default=20)
     parser.add_argument('--save_every', type=int, default=1,
                         help='Save a checkpoint every N epochs. The final epoch is always saved.')

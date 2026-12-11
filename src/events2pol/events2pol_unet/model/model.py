@@ -256,3 +256,67 @@ class UNet_v2(nn.Module):
         out = self.outconv(x)
 
         return out
+
+
+class UNet_v3(nn.Module):
+    """UNet_v2 with a fourth encoder/decoder level: same widths, bottleneck at 1/16 resolution."""
+
+    def __init__(self, num_bins):
+        super().__init__()
+        # - Encoder -
+
+        # (1) input: full resolution, num_bins channels
+        self.enc_1 = EncoderBlockRes(num_bins, 64, num_groups=8)
+
+        # (2) input: downsampled by 2, 64 channels
+        self.enc_2 = EncoderBlockRes(64, 128, num_groups=16)
+
+        # (3) input: downsampled by 4, 128 channels
+        self.enc_3 = EncoderBlockRes(128, 256, num_groups=32)
+
+        # (4) input: downsampled by 8, 256 channels
+        self.enc_4 = EncoderBlockRes(256, 512, num_groups=32)
+
+        # (5) input: downsampled by 16, 512 channels
+        self.enc_51 = nn.Conv2d(512, 512, kernel_size=3, padding=1)
+        self.norm_51 = nn.GroupNorm(32, 512)
+        self.enc_52 = nn.Conv2d(512, 512, kernel_size=3, padding=1)
+        self.norm_52 = nn.GroupNorm(32, 512)
+
+        # - Decoder -
+
+        self.dec_4 = DecoderBlockRes(512, 512, num_groups=32)
+        self.dec_3 = DecoderBlockRes(512, 256, num_groups=32)
+        self.dec_2 = DecoderBlockRes(256, 128, num_groups=16)
+        self.dec_1 = DecoderBlockRes(128, 64, num_groups=8)
+
+        self.outconv = nn.Conv2d(64, 3, kernel_size=1)
+
+    def forward(self, x):
+
+        # Encoder
+
+        skip_1, x = self.enc_1(x)
+        skip_2, x = self.enc_2(x)
+        skip_3, x = self.enc_3(x)
+        skip_4, x = self.enc_4(x)
+
+        x = self.norm_51(self.enc_51(x))
+        x = F.relu(x)
+        x = self.norm_52(self.enc_52(x))
+        x = F.relu(x)
+
+        # Decoder
+
+        x = self.dec_4(skip_4, x)
+        x = self.dec_3(skip_3, x)
+        x = self.dec_2(skip_2, x)
+        x = self.dec_1(skip_1, x)
+
+        out = self.outconv(x)
+
+        return out
+
+
+# Architectures selectable by name (train.py --model; stored in checkpoints as 'model').
+MODEL_ARCHS = {'UNet_v2': UNet_v2, 'UNet_v3': UNet_v3}

@@ -45,7 +45,7 @@ from skimage.metrics import structural_similarity as ssim
 from tqdm import tqdm
 
 from events2pol.train import EventsToPolDataset
-from events2pol.events2pol_unet.model.model import UNet_v2 as model_arch
+from events2pol.events2pol_unet.model.model import MODEL_ARCHS
 from events2pol.utils.eval_utils import (
     shift_aop_range, psnr, mae, aop_weight, circular_error_from_vectors, diff_display_scale,
 )
@@ -55,8 +55,11 @@ _REQUIRED_CHECKPOINT_KEYS = ('voxel_rms', 'tau_lo', 'tau_hi')
 DIFF_PERCENTILE = 99.0
 
 def load_model(args, device):
-    model = model_arch(num_bins=args.num_bins)
     checkpoint = torch.load(args.checkpoint_path, map_location='cpu', weights_only=True)
+    # Checkpoints without a 'model' key were all trained as UNet_v2.
+    arch_name = checkpoint.get('model', 'UNet_v2')
+    model = MODEL_ARCHS[arch_name](num_bins=args.num_bins)
+    print(f'Model: {arch_name}')
     missing = [k for k in _REQUIRED_CHECKPOINT_KEYS if k not in checkpoint]
     if missing:
         raise KeyError(

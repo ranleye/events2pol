@@ -66,9 +66,9 @@ Experiments are indexed in [experiments.md](experiments.md).
 
 ## [src_training.md](src_training.md)
 
-- `events2pol/events2pol_unet/model/model.py` — Complete. UNet architectures; `train.py` trains
-  `UNet_v2`.
-- `events2pol/train.py` — Complete. Trains `UNet_v2`.
+- `events2pol/events2pol_unet/model/model.py` — Complete. UNet architectures and the
+  `MODEL_ARCHS` name-to-class dict.
+- `events2pol/train.py` — Complete. Trains a UNet chosen with `--model` (`UNet_v2` or `UNet_v3`).
 - `events2pol/eval.py` — Complete. Evaluates a checkpoint on the test set.
 - `events2pol/visualize_prediction.py` — Complete. Plots GT against predicted DoLP and AoP for one
   events file.

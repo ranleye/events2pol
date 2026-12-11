@@ -488,3 +488,36 @@ confirm it directly.
 
 **Procedure.** As E15's main run, with the GT `.npy` replaced by a copy whose DoLP channel is
 `scipy.ndimage.uniform_filter(dolp, 5)` (AoP unchanged).
+
+### P8. Deeper UNet (`UNet_v3`) on the full `indoor_50` split
+
+**Question.** Does `UNet_v3` reach a lower validation loss than `UNet_v2` on the full seed-1 split
+(E13), by more than the spread between seeds?
+
+`UNet_v3` is `UNet_v2` with a fourth encoder/decoder level at the same widths (src_training.md,
+`model.py`): 23.45 M parameters against 8.89 M, and about twice the theoretical receptive field
+(about 230 px against 110 px). The motivation is the sparse input: at these biases most pixels
+fire 0-2 events over the sweep (E15), so the polarization of a pixel has to be estimated from its
+neighbours, and a larger receptive field gives the network more of them. Kernel size was not
+increased instead: 5x5 convolutions cost about 2.8 times as much per layer, mostly at full
+resolution, and increase the receptive field less than an extra level. Against the change: in the
+P5 runs, validation loss rises after its minimum while training loss keeps falling, so more
+parameters may widen the gap between them instead of lowering validation loss.
+
+**Procedure.** As P5, with `--model UNet_v3`, at the same seeds as the P5 runs (0, 42, 196), for
+about 50 epochs:
+```
+python -m events2pol.train --model UNet_v3 --data_dir $OF/events --gt_dir $OF/gt \
+  --voxel_rms_path data/indoor_50/voxel_rms.json --output_dir checkpoints/<run> \
+  --lr 5e-4 --lr_factor 0.5 --lr_patience 5 --lr_threshold 5e-3 --seed <seed> \
+  2>&1 | tee <run>.log
+```
+The startup lines should read `Model: UNet_v3` and `Total parameters: 23,449,219`. Compare, per
+seed and across seeds, the lowest validation loss, its epoch, and the epoch-averaged components
+(`loss_dolp`, `loss_aop`) at that epoch, with those of the P5 run with the same seed. Also compare
+the training loss at the same epochs, to see whether the extra capacity lowers training loss,
+validation loss, or both.
+
+**Expected result.** If the receptive field limits the AoP estimate, validation `loss_aop` falls
+by more than the seed-to-seed spread of P5; `loss_dolp` is expected to stay near the GT-noise level
+(E19). If training loss falls and validation loss does not, capacity is not the limit.

@@ -10,9 +10,13 @@ and theory are described in [src_overview.md](src_overview.md) and its detail fi
 | [exp_bias_and_sensor.md](exp_bias_and_sensor.md) | E1–E9, P1–P4: the `scene_b3` bias sweep |
 | [exp_dataset.md](exp_dataset.md) | E10–E14: `indoor_50` checks, curation, augmentation, split, loading speed |
 | [exp_gt_quality.md](exp_gt_quality.md) | E17, E20: noise and zero-light level of the FLIR GT |
-| [exp_training.md](exp_training.md) | E15, E16, E18, E19, P5, P6: overfit tests, screening runs, training runs |
+| [exp_training.md](exp_training.md) | E15, E16, E18, E19, P5, P6, P8: overfit tests, screening runs, training runs |
 
 **Conventions** (all detail files; each detail file lists its own additions and exceptions).
+- IDs: E (completed) and P (planned) are two separate lists, each numbered globally across all
+  detail files. When a planned experiment is completed, it gets the next E number, and its P
+  number is retired. A retired P number is not reused: a new planned experiment gets the number
+  after the highest P number ever used. P7 was completed as E19.
 - Commands run from the repository root in PowerShell, with `$env:PYTHONPATH="src"` and the
   `events2pol` conda environment's Python (`C:\Users\oddly\.conda\envs\events2pol\python.exe`),
   which the Metavision SDK requires.
@@ -112,3 +116,6 @@ Planned:
   the full seed-1 split, by validation loss and, for the chosen checkpoint, `eval.py` on `test/`?
 - **P6.** Overfit one scene against blurred GT DoLP (optional). Does overfitting against a 5x5
   box-blurred GT DoLP bring `loss_dolp` far below 0.032, confirming the E15 floor is GT noise?
+- **P8.** Deeper UNet (`UNet_v3`) on the full `indoor_50` split. Does a fourth UNet level, which
+  doubles the theoretical receptive field, lower the validation loss compared with `UNet_v2` (P5)
+  by more than the seed-to-seed spread?
