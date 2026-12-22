@@ -1,9 +1,0 @@
-torch>=2.11
-numpy>=1.26
-h5py>=3.16
-matplotlib>=3.11
-tqdm>=4.69
-scikit-image>=0.24
-opencv-python-headless>=4.5
-scipy>=1.17
-torchvision>=0.26
